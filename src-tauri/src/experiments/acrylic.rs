@@ -516,4 +516,20 @@ mod tests {
             (_, _, d) => assert!(matches!(d, Decision::Fallback(_))),
         }
     }
+
+    /// Fronteiras da faixa de builds, em números literais: mudar `MIN_BUILD` ou
+    /// `WINDOWS_11_BUILD` por engano precisa quebrar este teste.
+    #[test]
+    fn build_range_boundaries_with_transparency_enabled() {
+        assert_eq!(
+            decide(Some(17762), Some(1)),
+            Decision::Fallback(FallbackReason::BuildTooOld(17762))
+        );
+        assert_eq!(decide(Some(17763), Some(1)), Decision::Apply);
+        assert_eq!(decide(Some(21999), Some(1)), Decision::Apply);
+        assert_eq!(
+            decide(Some(22000), Some(1)),
+            Decision::Fallback(FallbackReason::BuildNotValidated(22000))
+        );
+    }
 }

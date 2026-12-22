@@ -44,7 +44,7 @@ where
 /// Como a janela experimental deve ser aberta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Nenhuma flag: a janela não é criada.
+   /// Nenhuma flag: a janela não é criada.
     Closed,
     /// `--glass-lab`: transparência da 2.1.2, sem Acrylic (referência de comparação).
     Plain,
