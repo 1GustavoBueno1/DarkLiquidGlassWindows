@@ -606,7 +606,7 @@ try {
     Add-Criterion 'assinatura (c): acompanha a inversao do fundo' $sig.Inversion.Ok $sig.Inversion.Detail
     Add-Criterion 'assinatura (d): perfil diferencial (normal - invertido)/2 tem degrau espalhado' $sig.Differential.Ok $sig.Differential.Detail
     Add-Criterion 'tinta escurece (luminancia <= 85% da referencia)' ($lumRatio -le 0.85) ('{0:P0}' -f $lumRatio)
-    Add-Check 'log: acrylic solicitado antes de exibir' ($log2 -match 'acrylic solicitado ao Tauri \(set_effects\), antes de exibir') 'linha do app'
+    Add-Check 'log: acrylic solicitado com a janela já visível' ($log2 -match 'acrylic solicitado ao Tauri \(set_effects\), com a janela já visível') 'linha do app'
     Add-Check 'log: sem fallback' ($log2 -notmatch 'NÃO aplicado|falha') 'sem "NÃO aplicado" nem "falha"'
     if ($visible.Count) {
       # Desfoque que COMEÇA e SE MANTÉM até o fim (BlurTimeline.ps1). Uma queda transitória

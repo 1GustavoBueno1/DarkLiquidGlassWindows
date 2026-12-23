@@ -141,9 +141,11 @@ pub struct Evaluation {
     pub decision: Decision,
 }
 
-/// Lê o sistema (somente leitura) e decide. Bloqueia por até ~6 s no pior caso
-/// (dois prazos de 3 s); é chamada uma vez, no `setup`, só quando o Acrylic foi
-/// solicitado.
+/// Lê o sistema (somente leitura) e decide. **Bloqueia, sem limite total
+/// garantido:** são duas consultas em sequência, e o prazo de 3 s cobre só a
+/// espera pelo término de cada `reg.exe` (~6 s nominais), não o início do
+/// processo, o `wait` após o `kill` nem a leitura da saída. Por isso é chamada
+/// uma vez, fora da thread principal, só quando o Acrylic foi solicitado.
 pub fn evaluate() -> Evaluation {
     let build = read_reg_number(KEY_VERSION, "CurrentBuildNumber", parse_build_number);
     let transparency = read_reg_number(
