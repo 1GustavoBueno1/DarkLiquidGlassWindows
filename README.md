@@ -165,6 +165,29 @@ Alterações na interface original deverão ser reversíveis.
 
 A aplicação deverá operar com privilégios mínimos e possuir mecanismos de recuperação antes de modificar a barra de tarefas original.
 
+## Teste limite (24/12/2026)
+
+Executável SHA-256 e195be3c…b08c. Saídas brutas fora do repositório
+(liquid-glass-evidencias/2026-12-24-teste-limite).
+
+- Injeções (cobertura, roubo de foco, janela entre lab e fundo): as três
+  deram Inconclusivo, como esperado.
+- Repetições normais: 29/30 aprovadas; mediana 266 ms, máximo 823 ms
+  (limite 500 ms).
+- Repetições com CPU em 100%: 4/30 aprovadas; mediana 845 ms,
+  máximo 1.573 ms (n=29).
+- Abre e fecha: aprovado em 100 ciclos, nenhum pedido do efeito após o
+  fechamento. Intervalo crítico da principal: 22 de 50.
+
+Pendências:
+- Normal-20: possível interferência manual, não confirmada.
+- Carga-08: janela de referência não apareceu em 30 s.
+- Injeção entre lab e fundo (Taskbar): 38 quadros com o fundo acima da
+  lab antes da janela injetada; causa não investigada.
+- Processos filhos não verificados no abre e fecha.
+
+
+
 ## Licença
 
 A licença do projeto ainda não foi definida.
