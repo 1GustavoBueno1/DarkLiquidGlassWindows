@@ -570,6 +570,7 @@ Monitorar:
     │       └── hooks/
     │
     ├── src-tauri/
+    │   ├── Cargo.toml        (aplicação e raiz do workspace)
     │   ├── capabilities/
     │   └── src/
     │       ├── app/
@@ -584,6 +585,8 @@ Monitorar:
     │
     ├── crates/
     │   └── guardian/
+    │       ├── Cargo.toml    (membro do workspace de src-tauri)
+    │       └── src/
     │
     ├── docs/
     │   ├── ARCHITECTURE.md
@@ -594,10 +597,11 @@ Monitorar:
     ├── AGENTS.md
     ├── CLAUDE.md
     ├── README.md
-    ├── Cargo.toml
     └── package.json
 
 Essa estrutura representa a evolução prevista da aplicação.
+
+O workspace do Cargo tem raiz em `src-tauri/Cargo.toml`. Os pacotes em `crates/` declaram essa raiz no campo `workspace` do próprio `Cargo.toml`. Assim, `Cargo.lock`, `target/` e os perfis de compilação permanecem em `src-tauri/`.
 
 Diretórios, módulos e arquivos deverão ser criados somente quando necessários.
 
