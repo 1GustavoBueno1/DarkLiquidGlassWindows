@@ -646,6 +646,78 @@ Nenhuma prova de conceito deverá ser considerada bem-sucedida sem validação p
 
 ---
 
+## ADR-020 — Refração real não adotada e simulação de refração adiada
+
+**Status:** Aceita.
+
+**Data:** 2026-12-26.
+
+### Contexto
+
+O ADR-012 prevê a simulação de refração (nível 3) e a refração real, em caráter experimental (nível 4). As duas foram investigadas na etapa 2.1, só por pesquisa, sem protótipo nem medição. O resultado está em `docs/poc/refracao.md`.
+
+O relatório recomendou uma prova de conceito pequena da simulação e a não adoção da refração real. O desenvolvedor responsável não autorizou a prova de conceito neste momento.
+
+### Decisão
+
+1. **Refração real:** não adotada.
+2. **Simulação de refração:** adiada. Será reavaliada na etapa 3.2 (Material Liquid Glass). Até lá, nenhuma prova de conceito de refração está autorizada.
+
+### Alternativas consideradas
+
+| Alternativa | Resultado da investigação |
+|---|---|
+| Distorcer uma cópia do papel de parede na página (simulação) | Viável, a validar. Adiada. |
+| Windows.Graphics.Capture com shader | No Windows 10, a borda amarela em volta do monitor não pode ser removida: a propriedade que a desliga só existe a partir do build 20348. |
+| Desktop Duplication com shader | Caminho mais provável para a refração real no Windows 10 19045, não validado. Não adotado, pelos motivos abaixo. |
+| Magnification API | Só amplia de maneira uniforme. |
+| Miniaturas do DWM em fatias | Só uma aproximação em degraus, com alta complexidade. |
+| Windows.UI.Composition | Não oferece deslocamento por pixel. |
+
+### Justificativa
+
+**Refração real:**
+
+- **Privacidade:** exigiria ler a tela inteira continuamente, inclusive mensagens, documentos e senhas visíveis.
+- **Uso diário:** a janela precisaria ser excluída da captura e sumiria das capturas e dos compartilhamentos de tela do usuário.
+- **Custo:** haveria trabalho sempre que algo mudasse na tela, inclusive em jogos (ADR-017). O custo não foi medido.
+- **Ganho visual pequeno:** com a tonalização de 65%, resta cerca de 35% do contraste do fundo, pelas medições da 2.1.4.
+- **Não é requisito:** o ADR-012 e o ROADMAP dizem isso expressamente.
+
+**Simulação:**
+
+- Mostra só o papel de parede. Com outra janela atrás, a borda exibiria algo que não está ali. Por isso serviria para a barra, mas não para os painéis.
+- A barra depende da AppBar (etapa 2.3), que ainda não existe.
+- O alinhamento da cópia com o desktop real e o custo em repouso são hipóteses não testadas.
+- Exigiria a crate `windows` como dependência direta.
+
+### Consequências positivas
+
+- Nenhuma captura de tela no produto.
+- Nenhuma dependência ou código nativo novo por causa da refração.
+- A etapa 2.1 deixa de depender de um efeito opcional.
+
+### Consequências negativas
+
+- O material fica sem o deslocamento de luz que caracteriza o Liquid Glass. O vidro continua com transparência, desfoque, tonalização, borda e sombra.
+- As hipóteses do relatório continuam sem resposta.
+
+### Critérios de validação
+
+Na etapa 3.2, a reavaliação da simulação deverá considerar:
+
+- Se a barra já usa a AppBar e com que frequência aparecem janelas atrás dela.
+- Os critérios propostos na seção 7.1 do relatório, a começar pelo alinhamento.
+- Nova autorização do desenvolvedor antes de qualquer prova de conceito.
+
+A refração real só deverá ser reconsiderada por meio de um novo ADR.
+
+### Histórico
+
+- 2026-12-26: decisão registrada. Complementa o ADR-012, que permanece válido, e se apoia no ADR-017.
+
+---
+
 ## 3. Modelo para novas decisões
 
 Utilize o seguinte formato para registrar novas decisões:

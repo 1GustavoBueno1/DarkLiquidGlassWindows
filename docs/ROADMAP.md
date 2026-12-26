@@ -168,18 +168,20 @@ Uma tarefa somente deverá ser considerada concluída após atender aos seus cri
 
 **Frontend:** Codex.
 
-**Planejamento e revisão:** ChatGPT.
+**Planejamento:** ChatGPT.
 
-- [ ] Criar uma janela transparente experimental.
-- [ ] Avaliar transparência real sobre o desktop.
-- [ ] Investigar desfoque nativo.
-- [ ] Investigar acrílico no Windows 10.
+**Revisão:** Claude (chat).
+
+- [x] Criar uma janela transparente experimental. Evidência: `docs/poc/2.1.2-transparencia.md`, seções 3 e 4.
+- [x] Avaliar transparência real sobre o desktop. Evidência: `docs/poc/2.1.2-transparencia.md`, seções 4 e 7.
+- [x] Investigar desfoque nativo. Evidência: `docs/poc/2.1.3-acrylic.md`, seções 3 e 5.
+- [x] Investigar acrílico no Windows 10. Evidência: `docs/poc/2.1.3-acrylic.md`, seções 3 a 5 e 19.
 - [ ] Avaliar reflexos e iluminação de bordas.
-- [ ] Investigar simulação de refração.
-- [ ] Investigar a viabilidade da refração real.
-- [ ] Implementar fallback visual.
-- [ ] Medir consumo de CPU, GPU e RAM.
-- [ ] Testar sobre fundos claros e escuros.
+- [x] Investigar simulação de refração. Evidência: `docs/poc/refracao.md`, seções 5.1, 5.2 e 7.1; adiada pelo ADR-020.
+- [x] Investigar a viabilidade da refração real. Evidência: `docs/poc/refracao.md`, seções 5.3 a 5.8 e 7.2; não adotada pelo ADR-020.
+- [x] Implementar fallback visual. Evidência: `docs/poc/2.1.3-acrylic.md`, seções 4, 8 e 19.8.
+- [x] Medir consumo de CPU, GPU e RAM. Evidência: `docs/poc/2.1.2-transparencia.md`, seção 6; `docs/poc/2.1.3-acrylic.md`, seção 7; `docs/poc/2.1.4-efeitos.md`, seção 4.
+- [x] Testar sobre fundos claros e escuros. Evidência: `docs/poc/2.1.4-efeitos.md`, seção 3.1.
 
 O experimento não deverá modificar a barra original do Windows.
 
