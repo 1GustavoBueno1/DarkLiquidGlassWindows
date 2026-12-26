@@ -8,12 +8,21 @@
 //! Abertura: somente quando o executável recebe a flag `--glass-lab` (2.1.2) ou
 //! `--glass-lab-acrylic` (2.1.3, com Acrylic; ver `acrylic.rs`).
 //! Fechamento: nativo (Alt+F4) ou junto com a janela principal.
-//! Nenhum comando IPC ou permissão de capability é necessário.
+//! Nenhum comando IPC ou permissão de capability é necessário nesses dois modos.
+//!
+//! `--glass-lab-effects` (2.1.4) abre a mesma janela com Acrylic e três efeitos
+//! independentes: tonalização e borda, desenhadas pela página, e sombra externa,
+//! que exige uma segunda janela (o Acrylic pinta todo o retângulo da janela em
+//! que está). Só a sombra usa IPC: o comando `glass_lab_shadow`.
 
 use std::error::Error;
 use std::ffi::OsStr;
+use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
+use tauri::utils::config::{WindowConfig, WindowEffectsConfig};
+use tauri::{
+    AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
+};
 
 use super::acrylic::{self, Decision};
 
@@ -22,6 +31,31 @@ pub const LABEL: &str = "glass-lab";
 
 /// Flag de linha de comando que habilita a janela experimental.
 pub const CLI_FLAG: &str = "--glass-lab";
+
+/// Flag de linha de comando que abre a Glass Lab com os efeitos da 2.1.4.
+pub const EFFECTS_CLI_FLAG: &str = "--glass-lab-effects";
+
+/// Efeitos ligados na abertura: `none` ou uma lista como `tint,border,shadow`.
+/// Existe para os testes, como `GLASS_LAB_ACRYLIC`. Nunca abre a janela sozinha:
+/// sem ela, `--glass-lab` e `--glass-lab-acrylic` são exatamente os da 2.1.3.
+pub const EFFECTS_ENV_VAR: &str = "GLASS_LAB_EFFECTS";
+
+/// Label da janela que desenha só a sombra externa.
+const SHADOW_LABEL: &str = "glass-lab-shadow";
+
+/// Deslocamento vertical da sombra (`0 14px 36px`), em pixels lógicos.
+const SHADOW_OFFSET_Y: f64 = 14.0;
+
+/// Quanto a janela da sombra passa da lab. O desfoque de 36px é uma gaussiana de
+/// desvio 18px, que só some a três desvios: com 36px haveria um corte visível.
+const SHADOW_EXTENT: f64 = 54.0;
+
+/// Quanto o desligamento da sombra espera a janela sumir antes de devolver erro.
+/// Ela some em milissegundos; a folga é para a máquina sobrecarregada.
+const SHADOW_CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Intervalo entre as verificações de que a janela da sombra sumiu.
+const SHADOW_CLOSE_POLL: Duration = Duration::from_millis(10);
 
 /// Label da janela principal, cujo encerramento também encerra a PoC.
 const MAIN_LABEL: &str = "main";
@@ -50,6 +84,64 @@ pub enum Mode {
     Plain,
     /// `--glass-lab-acrylic`, ou `--glass-lab` com `GLASS_LAB_ACRYLIC=1`.
     Acrylic,
+    /// `--glass-lab-effects`, ou o modo acima com `GLASS_LAB_EFFECTS` válida.
+    Effects(Effects),
+}
+
+/// Efeitos da 2.1.4 ligados na abertura. Depois disso quem os alterna é a página.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Effects {
+    pub tint: bool,
+    pub border: bool,
+    pub shadow: bool,
+}
+
+impl Effects {
+    const ALL: Self = Self {
+        tint: true,
+        border: true,
+        shadow: true,
+    };
+
+    /// Aceita `none` ou nomes conhecidos, sem repetição, separados por vírgula.
+    /// Qualquer outra coisa é `None`: um erro de digitação não pode virar um
+    /// teste de outra combinação.
+    fn parse(value: &OsStr) -> Option<Self> {
+        let mut effects = Self {
+            tint: false,
+            border: false,
+            shadow: false,
+        };
+        let value = value.to_str()?;
+        if value == "none" {
+            return Some(effects);
+        }
+        for name in value.split(',') {
+            let field = match name {
+                "tint" => &mut effects.tint,
+                "border" => &mut effects.border,
+                "shadow" => &mut effects.shadow,
+                _ => return None,
+            };
+            if std::mem::replace(field, true) {
+                return None;
+            }
+        }
+        Some(effects)
+    }
+
+    /// URL da página com os efeitos iniciais.
+    fn page(self) -> String {
+        let names: Vec<_> = [
+            (self.tint, "tint"),
+            (self.border, "border"),
+            (self.shadow, "shadow"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        format!("glass-lab.html?effects={}", names.join(","))
+    }
 }
 
 /// Determina o modo a partir dos argumentos e do valor da variável
@@ -72,6 +164,41 @@ where
     }
 }
 
+/// Como [`mode`], incluindo o modo de efeitos. `effects_env` só tem efeito quando
+/// o Acrylic já foi pedido: `--glass-lab` continua sendo a referência sem efeitos.
+pub fn mode_with_effects<I, S>(
+    args: I,
+    acrylic_env: Option<&OsStr>,
+    effects_env: Option<&OsStr>,
+) -> Mode
+where
+    I: IntoIterator<Item = S> + Clone,
+    S: AsRef<OsStr>,
+{
+    let flag = args
+        .clone()
+        .into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref() == OsStr::new(EFFECTS_CLI_FLAG));
+    let base = mode(args, acrylic_env);
+    if !flag && base != Mode::Acrylic {
+        return base;
+    }
+    match (effects_env.map(Effects::parse), flag) {
+        (Some(Some(effects)), _) => Mode::Effects(effects),
+        (None, true) => Mode::Effects(Effects::ALL),
+        (None, false) => base,
+        (Some(None), _) => {
+            eprintln!("[glass-lab] {EFFECTS_ENV_VAR} inválida: ignorada");
+            if flag {
+                Mode::Effects(Effects::ALL)
+            } else {
+                base
+            }
+        }
+    }
+}
+
 /// Cria a janela `glass-lab` a partir da configuração declarada.
 ///
 /// Como só é chamada uma vez, durante o `setup`, não existe caminho que crie
@@ -85,19 +212,36 @@ where
 /// (`acrylic::decide`), o motivo é registrado e a janela fica como na 2.1.2
 /// (translucidez CSS).
 pub fn open(app: &AppHandle, acrylic: bool) -> Result<(), Box<dyn Error>> {
-    let config = app
-        .config()
+    let config = declared_config(app)?;
+    if !acrylic {
+        WebviewWindowBuilder::from_config(app, config)?.build()?;
+        return Ok(());
+    }
+    open_acrylic(app, config, acrylic::effects_config())
+}
+
+/// Abre a mesma janela com os efeitos da 2.1.4: só a página e a tinta nativa mudam.
+pub fn open_effects(app: &AppHandle, effects: Effects) -> Result<(), Box<dyn Error>> {
+    let mut config = declared_config(app)?.clone();
+    config.url = WebviewUrl::App(effects.page().into());
+    open_acrylic(app, &config, acrylic::untinted_effects_config())
+}
+
+fn declared_config(app: &AppHandle) -> Result<&WindowConfig, Box<dyn Error>> {
+    app.config()
         .app
         .windows
         .iter()
         .find(|window| window.label == LABEL)
-        .ok_or("janela 'glass-lab' ausente em tauri.conf.json")?;
+        .ok_or_else(|| "janela 'glass-lab' ausente em tauri.conf.json".into())
+}
 
+fn open_acrylic(
+    app: &AppHandle,
+    config: &WindowConfig,
+    acrylic: WindowEffectsConfig,
+) -> Result<(), Box<dyn Error>> {
     let builder = WebviewWindowBuilder::from_config(app, config)?;
-    if !acrylic {
-        builder.build()?;
-        return Ok(());
-    }
 
     // Oculta só durante a criação. Quando a lab nascia visível, a principal às
     // vezes subia por instantes no teste de pixels; a hipótese é o foco que a
@@ -122,7 +266,7 @@ pub fn open(app: &AppHandle, acrylic: bool) -> Result<(), Box<dyn Error>> {
     let app = app.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("glass-lab-acrylic".into())
-        .spawn(move || evaluate_then_apply(&app))
+        .spawn(move || evaluate_then_apply(&app, acrylic))
     {
         eprintln!(
             "[glass-lab] acrylic NÃO aplicado (fallback: translucidez CSS): falha ao criar a thread: {error}"
@@ -132,7 +276,7 @@ pub fn open(app: &AppHandle, acrylic: bool) -> Result<(), Box<dyn Error>> {
 }
 
 /// Roda fora da thread principal: `acrylic::evaluate` bloqueia.
-fn evaluate_then_apply(app: &AppHandle) {
+fn evaluate_then_apply(app: &AppHandle, acrylic: WindowEffectsConfig) {
     let evaluation = acrylic::evaluate();
     eprintln!(
         "[glass-lab] acrylic solicitado; build: {}; EnableTransparency: {}",
@@ -145,7 +289,7 @@ fn evaluate_then_apply(app: &AppHandle) {
     }
 
     let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || apply_acrylic(&handle)) {
+    if let Err(error) = app.run_on_main_thread(move || apply_acrylic(&handle, acrylic)) {
         eprintln!(
             "[glass-lab] acrylic NÃO aplicado (fallback: translucidez CSS): falha ao voltar à thread principal: {error}"
         );
@@ -186,12 +330,12 @@ fn if_windows_open(app: &AppHandle, request: impl FnOnce(&WebviewWindow)) {
 }
 
 /// Solicita o efeito. Na thread principal, `set_effects` é executado na hora.
-fn apply_acrylic(app: &AppHandle) {
+fn apply_acrylic(app: &AppHandle, acrylic: WindowEffectsConfig) {
     if_windows_open(app, |window| {
         // O Tauri 2.13 descarta o resultado de `set_effects` no Windows: este
         // `Ok` só indica que o pedido foi aceito, não que o efeito existe.
         // A comprovação é por leitura de pixels (scripts/poc/2.1.3).
-        match window.set_effects(acrylic::effects_config()) {
+        match window.set_effects(acrylic) {
             Ok(()) => eprintln!(
                 "[glass-lab] acrylic solicitado ao Tauri (set_effects), com a janela já visível"
             ),
@@ -207,6 +351,99 @@ fn describe(value: &Result<u32, String>) -> String {
         Ok(v) => v.to_string(),
         Err(e) => format!("indisponível ({e})"),
     }
+}
+
+/// Mostra ou remove a sombra externa e devolve se ela ficou visível.
+///
+/// - Entrada: `visible`. Saída: `bool`. Erro: texto para diagnóstico.
+/// - `false` só é devolvido depois que a janela sumiu; se ela não sumir em
+///   [`SHADOW_CLOSE_LIMIT`], o resultado é erro.
+/// - Efeito colateral: cria ou destrói a janela `glass-lab-shadow`. Não emite eventos.
+/// - Só a própria lab pode chamar. Comandos do app não passam pela ACL sem um
+///   app manifest, por isso a verificação é feita aqui.
+///
+/// É `async` porque criar uma janela em um comando síncrono trava no Windows
+/// (limitação do WebView2 documentada pelo Tauri).
+#[tauri::command]
+pub async fn glass_lab_shadow(window: WebviewWindow, visible: bool) -> Result<bool, String> {
+    if window.label() != LABEL {
+        return Err("comando exclusivo da Glass Lab".into());
+    }
+    let result = match (window.get_webview_window(SHADOW_LABEL), visible) {
+        (None, true) => open_shadow(&window)
+            .map(|()| true)
+            .map_err(|error| error.to_string()),
+        (Some(shadow), false) => close_shadow(&shadow, SHADOW_CLOSE_LIMIT)
+            .await
+            .map(|()| false),
+        (_, unchanged) => Ok(unchanged),
+    };
+    result.inspect_err(|error| eprintln!("[glass-lab] falha ao alterar a sombra: {error}"))
+}
+
+/// Destrói a janela da sombra e espera ela sumir.
+///
+/// `destroy` só enfileira o pedido para a thread principal. O label sai do Tauri
+/// no `Destroyed`, quando a janela nativa já está sendo destruída; antes disso,
+/// religar encontraria a janela velha e não criaria outra. A espera dorme entre
+/// as verificações, por isso fica em uma thread própria para bloqueios
+/// (`spawn_blocking`): nem a principal nem as dos comandos `async` param.
+async fn close_shadow(shadow: &WebviewWindow, limit: Duration) -> Result<(), String> {
+    shadow.destroy().map_err(|error| error.to_string())?;
+    let app = shadow.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = Instant::now();
+        while app.get_webview_window(SHADOW_LABEL).is_some() {
+            if start.elapsed() >= limit {
+                return Err(format!("a janela da sombra não fechou em {limit:?}"));
+            }
+            std::thread::sleep(SHADOW_CLOSE_POLL);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("falha na espera pelo fechamento da sombra: {error}"))?
+}
+
+/// Cria a janela da sombra: transparente, sem Acrylic e indiferente ao mouse.
+///
+/// A lab é a dona (`owner`): o Windows mantém a sombra logo acima dela, as duas
+/// sobem e descem juntas, e a sombra é destruída com a lab. Ficar acima não cobre
+/// nada, porque `box-shadow` não pinta o interior do retângulo que a projeta.
+/// Nasce visível porque só assim o tao a exibe sem tirar o foco da lab.
+fn open_shadow(lab: &WebviewWindow) -> tauri::Result<()> {
+    let scale = lab.scale_factor()?;
+    let position = lab.outer_position()?.to_logical::<f64>(scale);
+    let size = lab.outer_size()?.to_logical::<f64>(scale);
+
+    let page = WebviewUrl::App("glass-lab.html?view=shadow".into());
+    let shadow = WebviewWindowBuilder::new(lab, SHADOW_LABEL, page)
+        .title("Glass Lab — sombra (experimental)")
+        .owner(lab)?
+        .position(
+            position.x - SHADOW_EXTENT,
+            position.y + SHADOW_OFFSET_Y - SHADOW_EXTENT,
+        )
+        .inner_size(
+            size.width + 2.0 * SHADOW_EXTENT,
+            size.height + 2.0 * SHADOW_EXTENT,
+        )
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .maximizable(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .focusable(false)
+        .build()?;
+
+    // Sem isto a sombra bloquearia cliques em volta da lab e na própria lab.
+    if let Err(error) = shadow.set_ignore_cursor_events(true) {
+        shadow.destroy()?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Encerra a janela experimental quando a janela principal é destruída.
@@ -237,7 +474,6 @@ pub fn close_with_main(window: &Window, event: &WindowEvent) {
 mod tests {
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
 
@@ -299,6 +535,86 @@ mod tests {
             Mode::Closed
         );
         assert_eq!(mode(["app.exe", "--Glass-Lab-Acrylic"], None), Mode::Closed);
+    }
+
+    fn effects_mode(args: &[&str], acrylic: Option<&str>, effects: Option<&str>) -> Mode {
+        mode_with_effects(args, acrylic.map(OsStr::new), effects.map(OsStr::new))
+    }
+
+    const NO_EFFECTS: Effects = Effects {
+        tint: false,
+        border: false,
+        shadow: false,
+    };
+
+    #[test]
+    fn without_effects_the_approved_modes_are_the_same() {
+        for args in [
+            &["app.exe"][..],
+            &["app.exe", "--glass-lab"],
+            &["app.exe", "--glass-lab-acrylic"],
+        ] {
+            for env in [None, Some("1"), Some("0")] {
+                assert_eq!(
+                    effects_mode(args, env, None),
+                    mode(args, env.map(OsStr::new))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effects_env_never_opens_the_lab_nor_changes_the_reference() {
+        for env in ["none", "tint,border,shadow"] {
+            assert_eq!(
+                effects_mode(&["app.exe"], Some("1"), Some(env)),
+                Mode::Closed
+            );
+            assert_eq!(
+                effects_mode(&["app.exe", "--glass-lab"], None, Some(env)),
+                Mode::Plain
+            );
+        }
+    }
+
+    #[test]
+    fn effects_mode_by_flag_or_by_env_with_acrylic() {
+        let flag = &["app.exe", "--glass-lab-effects"];
+        assert_eq!(effects_mode(flag, None, None), Mode::Effects(Effects::ALL));
+        assert_eq!(
+            effects_mode(flag, None, Some("none")),
+            Mode::Effects(NO_EFFECTS)
+        );
+        let only_tint = Mode::Effects(Effects {
+            tint: true,
+            ..NO_EFFECTS
+        });
+        for (args, acrylic) in [
+            (&["app.exe", "--glass-lab-acrylic"], None),
+            (&["app.exe", "--glass-lab"], Some("1")),
+        ] {
+            assert_eq!(effects_mode(args, acrylic, Some("tint")), only_tint);
+        }
+    }
+
+    #[test]
+    fn invalid_effects_env_is_ignored() {
+        for bad in ["", "tint,", "Tint", "tint,tint", "none,tint", "tint border"] {
+            assert_eq!(Effects::parse(OsStr::new(bad)), None, "{bad:?}");
+            assert_eq!(
+                effects_mode(&["app.exe", "--glass-lab-acrylic"], None, Some(bad)),
+                Mode::Acrylic
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_receives_the_initial_effects() {
+        assert_eq!(
+            Effects::ALL.page(),
+            "glass-lab.html?effects=tint,border,shadow"
+        );
+        assert_eq!(NO_EFFECTS.page(), "glass-lab.html?effects=");
     }
 
     /// Prazo dos testes que abrem janelas (levam ~1 s; a folga é para a WebView).
@@ -394,5 +710,86 @@ mod tests {
         let at = |e: &WindowEvent| matches!(e, WindowEvent::Destroyed);
         let requests = with_deadline(DEADLINE, move || requests_around_close(at));
         assert_eq!(requests, (true, false));
+    }
+
+    /// Abre a lab de verdade e roda `f` fora da thread principal, como o Tauri faz
+    /// com um comando `async`. Fecha tudo no fim, mesmo que `f` entre em pânico.
+    fn with_open_lab(f: impl FnOnce(&WebviewWindow) + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .setup(move |app| {
+                open(app.handle(), false)?;
+                let handle = app.handle().clone();
+                thread::spawn(move || {
+                    let lab = handle.get_webview_window(LABEL).unwrap();
+                    let test = std::panic::AssertUnwindSafe(|| f(&lab));
+                    let _ = tx.send(std::panic::catch_unwind(test));
+                    let main = handle.get_webview_window(MAIN_LABEL).unwrap();
+                    main.destroy().unwrap();
+                });
+                Ok(())
+            })
+            .on_window_event(close_with_main)
+            .build(tauri::generate_context!())
+            .unwrap();
+        app.run_return(|_, _| {});
+        if let Err(cause) = rx.try_recv().unwrap() {
+            std::panic::resume_unwind(cause);
+        }
+    }
+
+    fn set_shadow(lab: &WebviewWindow, visible: bool) -> Result<bool, String> {
+        tauri::async_runtime::block_on(glass_lab_shadow(lab.clone(), visible))
+    }
+
+    /// Com a thread principal ocupada, a destruição pedida demora a acontecer: é o
+    /// caso em que `false` cedo demais faria o `true` seguinte achar a janela velha.
+    #[test]
+    fn shadow_off_is_confirmed_and_a_quick_on_reopens_it() {
+        with_deadline(DEADLINE, || {
+            with_open_lab(|lab| {
+                assert_eq!(set_shadow(lab, true), Ok(true));
+                for cycle in 0..5 {
+                    lab.run_on_main_thread(|| thread::sleep(Duration::from_millis(100)))
+                        .unwrap();
+                    assert_eq!(set_shadow(lab, false), Ok(false));
+                    let left = lab.get_webview_window(SHADOW_LABEL).is_some();
+                    assert!(!left, "ciclo {cycle}: devolveu false com a janela aberta");
+                    assert_eq!(set_shadow(lab, true), Ok(true));
+                    assert!(
+                        is_alive(lab.app_handle(), SHADOW_LABEL),
+                        "ciclo {cycle}: devolveu true e a janela sumiu"
+                    );
+                }
+            })
+        });
+    }
+
+    /// Com a thread principal parada, a janela não tem como sumir: o resultado é
+    /// erro no prazo, nunca `false`. Depois que ela volta, desligar funciona.
+    #[test]
+    fn shadow_that_does_not_close_in_time_is_an_error() {
+        with_deadline(DEADLINE, || {
+            with_open_lab(|lab| {
+                assert_eq!(set_shadow(lab, true), Ok(true));
+                let shadow = lab.get_webview_window(SHADOW_LABEL).unwrap();
+                let (release, blocked) = mpsc::channel::<()>();
+                lab.run_on_main_thread(move || {
+                    let _ = blocked.recv();
+                })
+                .unwrap();
+                let limit = Duration::from_millis(200);
+                let start = Instant::now();
+                let result = tauri::async_runtime::block_on(close_shadow(&shadow, limit));
+                let waited = start.elapsed();
+                // Solta a principal antes de verificar: um pânico não pode deixá-la presa.
+                drop(release);
+                assert!(result.unwrap_err().contains("não fechou em 200ms"));
+                assert!(waited >= limit && waited < 10 * limit, "{waited:?}");
+                assert_eq!(set_shadow(lab, false), Ok(false));
+                assert!(lab.get_webview_window(SHADOW_LABEL).is_none());
+            })
+        });
     }
 }

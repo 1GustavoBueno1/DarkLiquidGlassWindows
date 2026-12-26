@@ -41,6 +41,12 @@ pub const TINT_RGB: (u8, u8, u8) = (0x09, 0x09, 0x0B);
 /// é o alfa do `GradientColor`.
 pub const TINT_ALPHA: u8 = 153;
 
+/// Opacidade mínima da tinta nativa, usada só por `--glass-lab-effects` (2.1.4):
+/// lá quem escurece é a página, para que 65% signifique 65% no total e desligar
+/// a tonalização a remova de fato. Não é 0 porque o `window-vibrancy` troca 0
+/// por 1 no Acrylic.
+pub const MIN_TINT_ALPHA: u8 = 1;
+
 /// Primeiro build com `ACCENT_ENABLE_ACRYLICBLURBEHIND` considerado pelo
 /// `window-vibrancy` (Windows 10 1809).
 pub const MIN_BUILD: u32 = 17763;
@@ -166,9 +172,18 @@ pub fn evaluate() -> Evaluation {
 
 /// Configuração entregue ao Tauri: Acrylic com a tinta `#09090B`.
 pub fn effects_config() -> WindowEffectsConfig {
+    effects_config_with_alpha(TINT_ALPHA)
+}
+
+/// O mesmo Acrylic com a tinta nativa no mínimo (`--glass-lab-effects`).
+pub fn untinted_effects_config() -> WindowEffectsConfig {
+    effects_config_with_alpha(MIN_TINT_ALPHA)
+}
+
+fn effects_config_with_alpha(alpha: u8) -> WindowEffectsConfig {
     WindowEffectsConfig {
         effects: vec![Effect::Acrylic],
-        color: Some(Color(TINT_RGB.0, TINT_RGB.1, TINT_RGB.2, TINT_ALPHA)),
+        color: Some(Color(TINT_RGB.0, TINT_RGB.1, TINT_RGB.2, alpha)),
         ..Default::default()
     }
 }
@@ -533,5 +548,13 @@ mod tests {
             decide(Some(22000), Some(1)),
             Decision::Fallback(FallbackReason::BuildNotValidated(22000))
         );
+    }
+
+    /// O Acrylic aprovado na 2.1.3 não pode mudar com a chegada do modo de efeitos.
+    #[test]
+    fn only_the_effects_mode_uses_the_minimum_native_tint() {
+        let alpha = |cfg: WindowEffectsConfig| cfg.color.map(|c| c.3);
+        assert_eq!(alpha(effects_config()), Some(153));
+        assert_eq!(alpha(untinted_effects_config()), Some(1));
     }
 }
