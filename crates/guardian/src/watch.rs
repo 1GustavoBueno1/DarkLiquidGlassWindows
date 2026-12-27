@@ -95,10 +95,13 @@ const GRACE: Duration = Duration::from_millis(500);
 /// Quanto se espera pelo fim do canal depois que o app termina.
 const DRAIN: Duration = Duration::from_secs(1);
 
-/// Quantas mensagens já na fila são lidas, no máximo, antes de uma decisão. É
-/// muito mais do que o app gera (um sinal a cada 2 s), e pouco o bastante para
-/// uma enxurrada não adiar nada: são milésimos de segundo.
+/// Tamanho de um lote de leitura da fila. Encher um lote não decide nada: só
+/// marca a hora de olhar o relógio.
 const BACKLOG: usize = 10_000;
+
+/// Quanto pode durar a leitura do que já está na fila. Só uma enxurrada sem fim
+/// chega aqui: o app gera um sinal a cada 2 s, e um lote leva milésimos.
+const FLOOD_LIMIT: Duration = Duration::from_millis(200);
 
 /// Quanto o Guardian espera por `aceito` depois de responder `pronto`.
 const ACCEPT_WAIT: Duration = Duration::from_secs(5);
@@ -390,7 +393,7 @@ pub(crate) fn follow_app(
                 // Um sinal recente pode estar na fila, atrás do que atrasou o
                 // Guardian. `now` é de antes da leitura: só se acusa o app pelo
                 // que já tinha chegado até ali.
-                found = channel.catch_up(events, clock, &mut held);
+                found = channel.read_queue(events, clock, &mut held);
                 if found.is_none() {
                     let hung = channel.watch.tick(now) == Verdict::Hung;
                     if hung {
@@ -438,7 +441,7 @@ pub(crate) fn follow_app(
         let left = drain_end.saturating_sub(clock());
         if left.is_zero() {
             // Acabou a espera, mas o que já está na fila ainda vale.
-            channel.catch_up(events, clock, &mut held);
+            channel.read_queue(events, clock, &mut held);
             break;
         }
         match events.recv_timeout(left) {
@@ -456,6 +459,16 @@ pub(crate) fn follow_app(
     });
 }
 
+/// Como acabou a leitura de um lote.
+enum Batch {
+    /// A fila esvaziou: tudo o que tinha chegado foi lido.
+    Emptied,
+    /// Leu [`BACKLOG`] mensagens. O que decide pode estar na próxima.
+    Full,
+    /// O fim do app, ou a falha em esperá-lo. O resto da fila não foi lido.
+    Found(Event),
+}
+
 /// O que o canal já contou sobre o app.
 struct Channel {
     accepted_at: Duration,
@@ -468,21 +481,42 @@ struct Channel {
 }
 
 impl Channel {
-    /// Lê, sem esperar e sem gravar, o que já está na fila, até [`BACKLOG`]
-    /// mensagens. Para antes no fim do app, ou na falta dele, e devolve o evento.
-    fn catch_up(
+    /// Lê, sem esperar e sem gravar, tudo o que já está na fila, lote a lote. Só
+    /// uma enxurrada que passe de [`FLOOD_LIMIT`] encerra a leitura antes. Para
+    /// também no fim do app, ou na falha em esperá-lo, e devolve o evento.
+    fn read_queue(
         &mut self,
         events: &Receiver<Event>,
         clock: &dyn Fn() -> Duration,
         held: &mut Vec<String>,
     ) -> Option<Event> {
-        for event in events.try_iter().take(BACKLOG) {
-            if matches!(event, Event::AppEnded | Event::WaitFailed(_)) {
-                return Some(event);
+        let limit = clock() + FLOOD_LIMIT;
+        loop {
+            match self.catch_up(events, clock, held) {
+                Batch::Emptied => return None,
+                Batch::Found(event) => return Some(event),
+                Batch::Full if clock() >= limit => return None,
+                Batch::Full => {}
             }
-            self.receive(event, clock(), &mut |text| held.push(text.to_owned()));
         }
-        None
+    }
+
+    /// Um lote de [`Channel::read_queue`].
+    fn catch_up(
+        &mut self,
+        events: &Receiver<Event>,
+        clock: &dyn Fn() -> Duration,
+        held: &mut Vec<String>,
+    ) -> Batch {
+        for _ in 0..BACKLOG {
+            match events.try_recv() {
+                Ok(event @ (Event::AppEnded | Event::WaitFailed(_))) => return Batch::Found(event),
+                Ok(event) => self.receive(event, clock(), &mut |text| held.push(text.to_owned())),
+                // Vazia, ou vazia e sem mais ninguém que escreva nela.
+                Err(_) => return Batch::Emptied,
+            }
+        }
+        Batch::Full
     }
 
     fn receive(&mut self, event: Event, now: Duration, log: &mut dyn FnMut(&str)) {
@@ -845,6 +879,71 @@ mod tests {
             &mut |text| log.borrow_mut().push(text.to_owned()),
         );
         assert_eq!(log.borrow().last().unwrap(), "fim normal");
+    }
+
+    /// Uma no fim do primeiro lote, outra alguns lotes depois.
+    const BEYOND_ONE_BATCH: [usize; 2] = [10_001, 35_000];
+
+    #[test]
+    fn alive_beyond_one_batch_prevents_the_accusation() {
+        // O relógio é simulado e não anda sozinho: o teto de tempo não participa.
+        for position in BEYOND_ONE_BATCH {
+            let (sender, events) = mpsc::channel();
+            // A primeira linha é gravada na hora, e gravá-la gasta a tolerância.
+            // A última leitura encontra o resto, com o sinal em `position`.
+            for _ in 0..position {
+                sender.send(line("ruído")).unwrap();
+            }
+            sender.send(alive(14.9)).unwrap();
+            let now = Cell::new(s(15.0));
+            let log = RefCell::new(Vec::new());
+            follow_app(
+                &events,
+                Watch::new(s(0.0)),
+                None,
+                &|| now.get(),
+                &|| {},
+                &mut |text| {
+                    let mut log = log.borrow_mut();
+                    log.push(text.to_owned());
+                    match log.len() {
+                        1 => now.set(s(15.6)),
+                        // Só se grava de novo depois da decisão: o app já pode
+                        // terminar sem influir nela.
+                        2 => end_after(0)(sender.clone()),
+                        _ => {}
+                    }
+                },
+            );
+            let log = log.into_inner();
+            assert_eq!(count(&log, "travado"), 0, "posição {position}");
+            assert_eq!(count(&log, "ignorado"), position, "nada some do log");
+            assert_eq!(log.last().unwrap(), "saída sem aviso");
+        }
+    }
+
+    #[test]
+    fn closing_beyond_one_batch_is_a_normal_end() {
+        for position in BEYOND_ONE_BATCH {
+            let (sender, events) = mpsc::channel();
+            for _ in 1..position {
+                sender.send(line("ruído")).unwrap();
+            }
+            sender.send(closing(0.5)).unwrap();
+            let log = RefCell::new(Vec::new());
+            // O app terminou em 1 s, e o Guardian só voltou em 4 s: resta a
+            // última leitura.
+            follow_app(
+                &events,
+                Watch::new(s(0.0)),
+                Some(s(1.0)),
+                &|| s(4.0),
+                &|| {},
+                &mut |text| log.borrow_mut().push(text.to_owned()),
+            );
+            let log = log.into_inner();
+            assert_eq!(log.last().unwrap(), "fim normal", "posição {position}");
+        }
     }
 
     #[test]

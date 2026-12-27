@@ -69,8 +69,8 @@ impl Watched {
     }
 }
 
-/// Tudo o que há em `place`, menos `dados`: a única pasta ignorada, e só com
-/// esse nome exato (E03).
+/// Tudo o que há em `place`, menos a pasta `dados` e o conteúdo dela: a única
+/// ignorada, e só com esse nome exato (E03). Um arquivo `dados` não é ignorado.
 fn snapshot(place: &Path) -> Snapshot {
     let mut found = Snapshot::new();
     let mut waiting = vec![PathBuf::new()];
@@ -82,7 +82,11 @@ fn snapshot(place: &Path) -> Snapshot {
         if kind.is_dir() {
             for entry in fs::read_dir(&full).unwrap() {
                 let child = path.join(entry.unwrap().file_name());
-                if child != Path::new("dados") {
+                // Segue atalhos de pasta, como a vigilância. Sem resposta, não
+                // dá para saber o que é: entra na comparação.
+                let ignored = child == Path::new("dados")
+                    && fs::metadata(place.join(&child)).is_ok_and(|kind| kind.is_dir());
+                if !ignored {
                     waiting.push(child);
                 }
             }
@@ -554,6 +558,29 @@ fn undeclared_file_is_detected() {
     assert_eq!(watched.changes().len(), 2);
     fs::write(scene.join(APP), "ppa").unwrap();
     assert_eq!(watched.changes().len(), 3);
+}
+
+#[test]
+fn file_named_dados_is_detected() {
+    let scene = workspace("negativos").join(unique("dados-arquivo"));
+    let data = scene.join("dados");
+    fs::create_dir(&scene).unwrap();
+    let watched = Watched::new(vec![scene.clone()]);
+    fs::write(&data, "x").unwrap();
+    let appeared = [format!("apareceu: {}", data.display())];
+    assert_eq!(watched.changes(), appeared);
+
+    // Era pasta, com conteúdo, e virou arquivo.
+    let scene = workspace("negativos").join(unique("dados-virou-arquivo"));
+    let data = scene.join("dados");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("log.txt"), "a").unwrap();
+    let watched = Watched::new(vec![scene.clone()]);
+    assert_eq!(watched.changes(), Vec::<String>::new());
+    fs::rename(&data, scene.with_file_name(unique("dados-antiga"))).unwrap();
+    fs::write(&data, "x").unwrap();
+    let appeared = [format!("apareceu: {}", data.display())];
+    assert_eq!(watched.changes(), appeared);
 }
 
 #[test]
