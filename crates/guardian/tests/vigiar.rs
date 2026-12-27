@@ -40,20 +40,49 @@ type Snapshot = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
 /// Locais que não podem mudar durante um teste.
 struct Watched {
-    places: Vec<PathBuf>,
-    before: Vec<Snapshot>,
+    places: Vec<Place>,
+}
+
+struct Place {
+    path: PathBuf,
+    is_scene: bool,
+    before: Snapshot,
 }
 
 impl Watched {
+    /// Nada é ignorado nestes locais. É a regra da pasta real.
     fn new(places: Vec<PathBuf>) -> Self {
-        let before = places.iter().map(|place| snapshot(place)).collect();
-        Self { places, before }
+        let mut watched = Self { places: Vec::new() };
+        for path in places {
+            watched.add(path, false);
+        }
+        watched
+    }
+
+    /// Acrescenta uma cena. Só nela a pasta `dados` pode mudar.
+    fn with_scene(mut self, scene: &Path) -> Self {
+        self.add(scene.to_owned(), true);
+        self
+    }
+
+    fn add(&mut self, path: PathBuf, is_scene: bool) {
+        let before = snapshot(&path, is_scene);
+        self.places.push(Place {
+            path,
+            is_scene,
+            before,
+        });
     }
 
     fn changes(&self) -> Vec<String> {
         let mut changes = Vec::new();
-        for (place, before) in self.places.iter().zip(&self.before) {
-            let after = snapshot(place);
+        for Place {
+            path: place,
+            is_scene,
+            before,
+        } in &self.places
+        {
+            let after = snapshot(place, *is_scene);
             let paths = before.keys().chain(after.keys());
             for path in paths.collect::<std::collections::BTreeSet<_>>() {
                 let what = match (before.get(path), after.get(path)) {
@@ -69,9 +98,10 @@ impl Watched {
     }
 }
 
-/// Tudo o que há em `place`, menos a pasta `dados` e o conteúdo dela: a única
-/// ignorada, e só com esse nome exato (E03). Um arquivo `dados` não é ignorado.
-fn snapshot(place: &Path) -> Snapshot {
+/// Tudo o que há em `place`. Em uma cena, menos a pasta `dados` e o conteúdo
+/// dela: a única ignorada, e só com esse nome exato (E03). Um arquivo `dados`
+/// não é ignorado.
+fn snapshot(place: &Path, is_scene: bool) -> Snapshot {
     let mut found = Snapshot::new();
     let mut waiting = vec![PathBuf::new()];
     while let Some(path) = waiting.pop() {
@@ -84,7 +114,8 @@ fn snapshot(place: &Path) -> Snapshot {
                 let child = path.join(entry.unwrap().file_name());
                 // Segue atalhos de pasta, como a vigilância. Sem resposta, não
                 // dá para saber o que é: entra na comparação.
-                let ignored = child == Path::new("dados")
+                let ignored = is_scene
+                    && child == Path::new("dados")
                     && fs::metadata(place.join(&child)).is_ok_and(|kind| kind.is_dir());
                 if !ignored {
                     waiting.push(child);
@@ -174,7 +205,7 @@ impl Scene {
         eventually("mover a cena", secs(10.0), || {
             fs::rename(&draft, &root).is_ok()
         });
-        let watched = Watched::new(vec![real.clone(), root.clone()]);
+        let watched = Watched::new(vec![real.clone()]).with_scene(&root);
         Ok(Self {
             root,
             real,
@@ -527,7 +558,7 @@ fn outside_write_is_detected() {
     let mut targets = vec![real.clone(), scene.clone()];
     targets.extend(CONTROLS.map(|name| scene.join("controle").join(name)));
     for target in targets {
-        let watched = Watched::new(vec![real.clone(), scene.clone()]);
+        let watched = Watched::new(vec![real.clone()]).with_scene(&scene);
         assert_eq!(watched.changes(), Vec::<String>::new());
         fs::write(target.join("proposital.txt"), "x").unwrap();
         assert_eq!(watched.changes().len(), 1, "{}", target.display());
@@ -545,7 +576,7 @@ fn undeclared_file_is_detected() {
     let scene = workspace("negativos").join(unique("declarado"));
     fs::create_dir(&scene).unwrap();
     fs::write(scene.join(APP), "app").unwrap();
-    let watched = Watched::new(vec![scene.clone()]);
+    let watched = Watched::new(vec![]).with_scene(&scene);
 
     fs::create_dir(scene.join("dados")).unwrap();
     fs::write(scene.join("dados").join("log.txt"), "a").unwrap();
@@ -565,7 +596,7 @@ fn file_named_dados_is_detected() {
     let scene = workspace("negativos").join(unique("dados-arquivo"));
     let data = scene.join("dados");
     fs::create_dir(&scene).unwrap();
-    let watched = Watched::new(vec![scene.clone()]);
+    let watched = Watched::new(vec![]).with_scene(&scene);
     fs::write(&data, "x").unwrap();
     let appeared = [format!("apareceu: {}", data.display())];
     assert_eq!(watched.changes(), appeared);
@@ -575,12 +606,36 @@ fn file_named_dados_is_detected() {
     let data = scene.join("dados");
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join("log.txt"), "a").unwrap();
-    let watched = Watched::new(vec![scene.clone()]);
+    let watched = Watched::new(vec![]).with_scene(&scene);
     assert_eq!(watched.changes(), Vec::<String>::new());
     fs::rename(&data, scene.with_file_name(unique("dados-antiga"))).unwrap();
     fs::write(&data, "x").unwrap();
     let appeared = [format!("apareceu: {}", data.display())];
     assert_eq!(watched.changes(), appeared);
+}
+
+#[test]
+fn nothing_is_ignored_in_the_real_folder() {
+    // O mesmo caminho de qualquer cena, com uma pasta descartável no papel da
+    // real. `dados` é livre na cena, e só nela.
+    let folder = workspace("negativos").join(unique("real-com-dados"));
+    let real = folder.join("papel-da-real");
+    fs::create_dir_all(&real).unwrap();
+    let scene = Scene::try_with("real-com-dados", real.clone(), |_| {}).unwrap();
+    scene.create_data();
+    fs::write(scene.data().join("log.txt"), "a").unwrap();
+    assert_eq!(scene.watched.changes(), Vec::<String>::new());
+
+    let data = real.join("dados");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("log.txt"), "a").unwrap();
+    let appeared =
+        [data.clone(), data.join("log.txt")].map(|path| format!("apareceu: {}", path.display()));
+    assert_eq!(scene.watched.changes(), appeared);
+
+    // Tira a prova de lá, para a conferência do fim valer para o resto.
+    fs::rename(&data, folder.join("retirada")).unwrap();
+    scene.finish();
 }
 
 #[test]

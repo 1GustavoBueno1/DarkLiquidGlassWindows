@@ -829,9 +829,11 @@ mod tests {
             flood(&sender, Duration::from_millis(1500));
             end_after(0)(sender);
         });
-        let (at, times) = when(&log, "travado");
-        assert_eq!(times, 1);
-        assert!(at.unwrap() < Duration::from_secs(1), "{at:?}");
+        assert_eq!(when(&log, "travado").1, 1);
+        // O momento da decisão. A linha `travado` só sai depois de gravadas as
+        // que foram lidas, e gravar mais de 100 mil é trabalho deste teste.
+        let acted = when(&log, "agir").0.unwrap();
+        assert!(acted < Duration::from_secs(1), "{acted:?}");
     }
 
     #[test]
