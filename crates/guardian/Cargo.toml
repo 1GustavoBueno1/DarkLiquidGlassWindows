@@ -1,0 +1,17 @@
+[package]
+name = "guardian"
+version = "0.0.1"
+description = "Guardian do Dark Liquid Glass Windows: vigia o app a partir de outro processo"
+edition = "2024"
+workspace = "../../src-tauri"
+default-run = "guardian"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

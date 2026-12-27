@@ -1,7 +1,10 @@
 mod experiments;
+mod guardian_lab;
 
 use experiments::glass_lab::Mode;
 use experiments::{acrylic, glass_lab};
+use guardian::Dirs;
+use tauri::RunEvent;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -11,8 +14,22 @@ fn greet(name: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 2.2: instância única, antes do Tauri e do Guardian. `_instance` é a trava
+    // e precisa durar até o fim do processo.
+    let (dirs, _instance) = match guardian::claim_instance(Dirs::for_user()) {
+        Ok(claimed) => claimed,
+        Err(refusal) => std::process::exit(refusal.refuse(guardian_lab::warn)),
+    };
+    // Só com `--guardian-lab`. O Guardian nasce antes do Tauri, em segundo plano.
+    let session = guardian_lab::start(dirs, std::env::args_os());
+    let beating = session.clone();
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(session) = beating {
+                guardian_lab::beat(app.handle().clone(), session);
+            }
+
             // PoC 2.1.2 a 2.1.4: a janela experimental só existe com `--glass-lab`,
             // `--glass-lab-acrylic` ou `--glass-lab-effects`. Uma falha nela não
             // deve impedir a janela principal de funcionar.
@@ -34,6 +51,12 @@ pub fn run() {
         })
         .on_window_event(glass_lab::close_with_main)
         .invoke_handler(tauri::generate_handler![greet, glass_lab::glass_lab_shadow])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(move |_app, event| {
+            // Também chega ao desligar ou sair do Windows.
+            if let (RunEvent::Exit, Some(session)) = (event, &session) {
+                session.close();
+            }
+        });
 }
