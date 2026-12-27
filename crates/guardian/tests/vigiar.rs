@@ -1573,6 +1573,34 @@ fn watcher_ignores_only_the_data_folder() {
 }
 
 #[test]
+fn watcher_ignores_dados_only_if_it_is_a_folder() {
+    type Case<'a> = (&'a str, &'a dyn Fn(&Path));
+    let cases: [Case; 3] = [
+        ("arquivo", &|dados| fs::write(dados, "x").unwrap()),
+        // O que existe no fim é uma pasta, mas o que veio antes não era.
+        ("arquivo-trocado-por-pasta", &|dados| {
+            fs::write(dados, "x").unwrap();
+            fs::remove_file(dados).unwrap();
+            fs::create_dir(dados).unwrap();
+        }),
+        // Sumiu antes da conferência: não dá mais para saber o que era.
+        ("sumiu", &|dados| {
+            fs::create_dir(dados).unwrap();
+            fs::remove_dir(dados).unwrap();
+        }),
+    ];
+    let results = cases.map(|(name, change)| {
+        let (scenes, scene, real) = watched_folders(name);
+        let watcher = Watcher::start(&scenes, &real);
+        change(&scene.join("dados"));
+        let (code, lines) = watcher.end();
+        (name, code, accused(&lines, r"cena-1\dados"))
+    });
+    let expected = cases.map(|(name, _)| (name, 1, true));
+    assert_eq!(results, expected);
+}
+
+#[test]
 fn watcher_accepts_only_folders_among_the_scenes() {
     // C04: na raiz só cabem cenas, que são pastas.
     let (scenes, _, real) = watched_folders("vigia-raiz");
