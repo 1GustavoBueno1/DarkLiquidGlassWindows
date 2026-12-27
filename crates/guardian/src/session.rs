@@ -18,7 +18,7 @@ use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -35,6 +35,9 @@ const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// Espera pelo término de um Guardian que falhou, antes de criar outro.
 const END_WAIT: Duration = Duration::from_secs(5);
+
+/// Intervalo entre duas olhadas em um Guardian que nasceu sem canal.
+const END_RETRY: Duration = Duration::from_millis(50);
 
 /// Espera pelo Guardian da abertura anterior (seção 3.7): mais do que os 30 s
 /// que ele pode levar restaurando (D8).
@@ -124,7 +127,8 @@ pub enum Moment<'a> {
     Ended {
         pid: u32,
     },
-    /// Na thread de escrita, antes e depois de cada linha.
+    /// Na thread de escrita, antes e depois de cada linha. Antes, `encerrando`
+    /// ainda está com instante zero: ele só é marcado na hora de escrever.
     Writing(&'a str),
     Written(&'a str),
 }
@@ -135,8 +139,9 @@ type Observer = Arc<dyn Fn(Moment<'_>) + Send + Sync>;
 /// simuladas no lugar das do Windows.
 struct Launched {
     pid: u32,
-    input: Box<dyn Write + Send>,
-    output: Box<dyn Read + Send>,
+    /// Stdin e stdout. `None`: nasceu sem as peças para conversar. Não serve,
+    /// mas existe, e outro só pode vir depois de confirmado o fim dele (C05).
+    channel: Option<(Box<dyn Write + Send>, Box<dyn Read + Send>)>,
     kill: Box<dyn FnMut() -> io::Result<()> + Send>,
     wait_end: Box<dyn FnOnce() -> io::Result<()> + Send>,
 }
@@ -309,10 +314,7 @@ impl Coordinator {
         };
         self.set_phase(Phase::Closed);
         self.set_outbox(None);
-        // O instante é o do envio, não o da leitura (E01).
-        let announced = outbox
-            .zip(platform::awake_time().ok())
-            .is_some_and(|(outbox, now)| outbox.close(true, now, ANNOUNCE_WAIT));
+        let announced = outbox.is_some_and(|outbox| outbox.close(true, ANNOUNCE_WAIT));
         // Só falha se `close` já desistiu de esperar.
         let _ = reply.send(Closed {
             restored: true,
@@ -342,7 +344,8 @@ impl Coordinator {
                 return Opening::Closed(reply, None);
             }
             (self.observe)(Moment::SpawnCall);
-            // Sem processo criado, não há o que encerrar: vai para a próxima.
+            // Erro aqui é sempre sem processo criado: não há o que encerrar, e
+            // vai para a próxima.
             let Ok(launched) = (self.launch)() else {
                 continue;
             };
@@ -358,15 +361,20 @@ impl Coordinator {
     fn attempt(&mut self, attempt: u32, launched: Launched) -> Option<Opening> {
         let Launched {
             pid,
-            input,
-            output,
+            channel,
             mut kill,
             wait_end,
         } = launched;
         (self.observe)(Moment::Spawned { pid });
-        // Sem as três threads não dá para conversar com ele: conta como falha.
-        let ready = self.listen(attempt, output, wait_end);
-        let outbox = ready.and_then(|()| Outbox::start(input, Arc::clone(&self.observe)));
+        // Sem canal, ou sem as três threads, não dá para conversar com ele:
+        // conta como falha, e o término é confirmado como o de qualquer outro.
+        let ready = self
+            .watch_end(attempt, wait_end)
+            .and_then(|()| channel.ok_or_else(|| io::Error::other("Guardian criado sem canal")));
+        let outbox = ready.and_then(|(input, output)| {
+            self.listen(attempt, output)?;
+            Outbox::start(input, Arc::clone(&self.observe))
+        });
 
         let mut ended = false;
         if let Ok(outbox) = outbox {
@@ -419,11 +427,10 @@ impl Coordinator {
         (self.expect(attempt, GuardianMessage::Active), true)
     }
 
-    /// Duas threads por Guardian: uma lê o stdout, a outra espera ele terminar.
-    fn listen(
+    /// Uma thread por Guardian, que só espera ele terminar.
+    fn watch_end(
         &self,
         attempt: u32,
-        output: Box<dyn Read + Send>,
         wait_end: Box<dyn FnOnce() -> io::Result<()> + Send>,
     ) -> io::Result<()> {
         let sender = self.sender.clone();
@@ -432,7 +439,11 @@ impl Coordinator {
             if wait_end().is_ok() {
                 let _ = sender.send(Message::Ended { attempt });
             }
-        })?;
+        })
+    }
+
+    /// Outra, que só lê o stdout dele.
+    fn listen(&self, attempt: u32, output: Box<dyn Read + Send>) -> io::Result<()> {
         let sender = self.sender.clone();
         spawn("guardian-leitura", move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -562,7 +573,8 @@ struct Slots {
     accept: bool,
     /// Só o sinal mais novo interessa: um novo substitui o que espera.
     alive: Option<Duration>,
-    closing: Option<(bool, Duration)>,
+    /// Sem instante: ele é o da escrita, não o do pedido (C03).
+    closing: Option<bool>,
     /// O canal não será mais usado.
     abandoned: bool,
     /// A thread de escrita acabou; `true` se `encerrando` entrou no canal.
@@ -595,7 +607,7 @@ impl Outbox {
     /// Entrega `encerrando` e espera a confirmação de que ele entrou no canal.
     /// `false`: não entrou no prazo, ou o próprio `aceito` ainda estava na fila,
     /// e nesse caso os dois são cancelados e o canal só fecha.
-    fn close(&self, restored: bool, at: Duration, wait: Duration) -> bool {
+    fn close(&self, restored: bool, wait: Duration) -> bool {
         let mut slots = hold(&self.slots);
         if slots.accept {
             slots.accept = false;
@@ -603,7 +615,7 @@ impl Outbox {
             self.changed.notify_all();
             return false;
         }
-        slots.closing = Some((restored, at));
+        slots.closing = Some(restored);
         self.changed.notify_all();
         let (slots, _) = self
             .changed
@@ -616,9 +628,18 @@ impl Outbox {
     /// fim do canal.
     fn write_to(&self, mut pipe: Box<dyn Write + Send>, observe: &dyn Fn(Moment<'_>)) {
         let mut announced = false;
-        while let Some(message) = self.next() {
+        while let Some(mut message) = self.next() {
+            observe(Moment::Writing(&message.to_line()));
+            // O Guardian conta os 15 s a partir deste instante: a espera na fila
+            // ou por um canal cheio não pode gastá-los (C03).
+            if let AppMessage::Closing { at, .. } = &mut message {
+                // Sem relógio não há instante a dar, e o aviso não é enviado.
+                let Ok(now) = platform::awake_time() else {
+                    break;
+                };
+                *at = now;
+            }
             let line = message.to_line();
-            observe(Moment::Writing(&line));
             // A fila está solta aqui: um canal cheio não prende quem enfileira.
             let written = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush());
             if written.is_err() {
@@ -645,7 +666,9 @@ impl Outbox {
             if std::mem::take(&mut slots.accept) {
                 return Some(AppMessage::Accepted);
             }
-            if let Some((restored, at)) = slots.closing.take() {
+            if let Some(restored) = slots.closing.take() {
+                // `write_to` marca o instante logo antes de escrever.
+                let at = Duration::ZERO;
                 return Some(AppMessage::Closing { restored, at });
             }
             if let Some(at) = slots.alive.take() {
@@ -673,24 +696,51 @@ fn launch_guardian(exe: &Path, app_started: u64) -> io::Result<Launched> {
     // Fora do Job do app, para sobreviver a quem o encerrar inteiro, como o
     // `cargo run`. Nem todo Job permite sair; aí o Guardian nasce dentro.
     const ACCESS_DENIED: i32 = 5;
-    let mut child = match spawn(CREATE_BREAKAWAY_FROM_JOB) {
+    let child = match spawn(CREATE_BREAKAWAY_FROM_JOB) {
         Err(error) if error.raw_os_error() == Some(ACCESS_DENIED) => spawn(0)?,
         other => other?,
     };
-    let pieces =
-        Process::of_child(&child).map(|process| (process, child.stdin.take(), child.stdout.take()));
-    let Ok((process, Some(input), Some(output))) = pieces else {
-        // Sem as peças, este Guardian não serve: não pode ficar solto.
-        child.kill()?;
-        return Err(io::Error::other("Guardian criado sem canal"));
+    let waiter = Process::of_child(&child);
+    Ok(assemble(child, waiter))
+}
+
+/// `waiter` é um segundo identificador do mesmo processo, para esperar o fim
+/// dele em outra thread. O processo já existe: daqui não sai erro, só um
+/// Guardian com ou sem canal (C05).
+fn assemble(mut child: Child, waiter: io::Result<Process>) -> Launched {
+    let pid = child.id();
+    let input = child.stdin.take();
+    let output = child.stdout.take();
+    let Ok(process) = waiter else {
+        // Com um identificador só, esperar prenderia o `Child`, e ninguém o
+        // encerraria. As duas threads o dividem, e a espera olha de vez em
+        // quando, só pelos mesmos 5 s que a coordenadora aguarda.
+        let child = Arc::new(Mutex::new(child));
+        let watched = Arc::clone(&child);
+        return Launched {
+            pid,
+            channel: None,
+            kill: Box::new(move || hold(&child).kill()),
+            wait_end: Box::new(move || {
+                let deadline = Deadline::after(END_WAIT);
+                while hold(&watched).try_wait()?.is_none() {
+                    if deadline.left().is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    thread::sleep(END_RETRY);
+                }
+                Ok(())
+            }),
+        };
     };
-    Ok(Launched {
-        pid: child.id(),
-        input: Box::new(input),
-        output: Box::new(output),
+    Launched {
+        pid,
+        channel: input
+            .zip(output)
+            .map(|(input, output)| (Box::new(input) as _, Box::new(output) as _)),
         kill: Box::new(move || child.kill()),
         wait_end: Box::new(move || process.wait(None).map(|_| ())),
-    })
+    }
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -793,8 +843,7 @@ mod tests {
             let on_kill = Arc::clone(&shared);
             Ok(Launched {
                 pid: 1000 + all.answers.len() as u32,
-                input: Box::new(pipe),
-                output: Box::new(Output { chunks, left: b"" }),
+                channel: Some((Box::new(pipe), Box::new(Output { chunks, left: b"" }))),
                 kill: Box::new(move || {
                     on_kill.lock().unwrap().kills += 1;
                     if ends {
@@ -915,10 +964,48 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
             opener.shut(false);
         });
-        assert!(outbox.close(true, crate::ticks(3), SHORT));
+        assert!(outbox.close(true, SHORT));
         outbox.alive(crate::ticks(4));
         settle();
-        assert_eq!(pipe.text(), "aceito\nvivo 1\nencerrando 3\n");
+        let text = pipe.text();
+        let closing = text.strip_prefix("aceito\nvivo 1\n").expect(&text);
+        let closing = closing.strip_suffix('\n').expect(&text);
+        assert!(
+            matches!(
+                AppMessage::parse(closing),
+                Ok(AppMessage::Closing { restored: true, .. })
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn closing_instant_is_marked_when_it_is_written() {
+        // C03: o canal fica cheio por 500 ms depois do pedido de fechamento.
+        let (launch, fake) = fake_launcher(true, true);
+        let (setup, _dirs) = open("instante", launch, SHORT, |_| {});
+        settle();
+        let pipe = fake.lock().unwrap().pipes[0].clone();
+        fake.lock().unwrap().answers[0].send("ativo\n").unwrap();
+        wait_phase(&setup.session, Phase::Active, SHORT);
+        pipe.shut(true);
+        setup.session.alive();
+        settle();
+        let opener = pipe.clone();
+        let opened = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let now = platform::awake_time().unwrap();
+            opener.shut(false);
+            now
+        });
+        assert!(setup.session.close().announced);
+        let opened = opened.join().unwrap();
+        let text = pipe.text();
+        let Ok(AppMessage::Closing { at, .. }) = AppMessage::parse(text.lines().last().unwrap())
+        else {
+            panic!("{text}");
+        };
+        assert!(at >= opened, "marcado {:?} antes de escrever", opened - at);
     }
 
     #[test]
@@ -931,7 +1018,7 @@ mod tests {
         outbox.alive(crate::ticks(1));
         settle();
         let began = Instant::now();
-        assert!(!outbox.close(true, crate::ticks(2), SHORT));
+        assert!(!outbox.close(true, SHORT));
         let waited = began.elapsed();
         assert!(waited >= Duration::from_millis(900), "{waited:?}");
         assert!(waited < Duration::from_millis(1500), "{waited:?}");
@@ -944,7 +1031,7 @@ mod tests {
         let outbox = Outbox::default();
         outbox.accept();
         let began = Instant::now();
-        assert!(!outbox.close(true, crate::ticks(1), SHORT));
+        assert!(!outbox.close(true, SHORT));
         assert!(began.elapsed() < Duration::from_millis(500));
 
         let pipe = Pipe::default();
@@ -967,7 +1054,7 @@ mod tests {
         outbox.accept();
         settle();
         let began = Instant::now();
-        assert!(!outbox.close(true, crate::ticks(1), SHORT));
+        assert!(!outbox.close(true, SHORT));
         assert!(began.elapsed() < Duration::from_millis(500));
     }
 
@@ -1057,6 +1144,86 @@ mod tests {
         );
         let closed = setup.session.close();
         assert!(closed.restored && !closed.announced);
+    }
+
+    /// O primeiro Guardian nasce sem canal; os seguintes respondem `pronto`.
+    fn broken_launcher(ends: bool) -> (Launcher, Arc<Mutex<Fake>>) {
+        let (mut launch, fake) = fake_launcher(true, ends);
+        let mut first = true;
+        let broken = move || {
+            let mut launched = launch()?;
+            if std::mem::take(&mut first) {
+                launched.channel = None;
+            }
+            Ok(launched)
+        };
+        (Box::new(broken), fake)
+    }
+
+    #[test]
+    fn broken_launch_ends_before_another_is_created() {
+        // C05: o término do primeiro é confirmado antes de criar o segundo.
+        let (launch, fake) = broken_launcher(true);
+        let moments = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&moments);
+        let (setup, _dirs) = open("sem-canal", launch, SHORT, move |moment| match moment {
+            Moment::SpawnCall => seen.lock().unwrap().push("chamada".to_owned()),
+            Moment::Spawned { pid } => seen.lock().unwrap().push(format!("criado {pid}")),
+            Moment::Ended { pid } => seen.lock().unwrap().push(format!("terminou {pid}")),
+            _ => {}
+        });
+        settle();
+        assert_eq!(
+            *moments.lock().unwrap(),
+            [
+                "chamada",
+                "criado 1001",
+                "terminou 1001",
+                "chamada",
+                "criado 1002"
+            ]
+        );
+        fake.lock().unwrap().answers[1].send("ativo\n").unwrap();
+        wait_phase(&setup.session, Phase::Active, SHORT);
+        assert_eq!(fake.lock().unwrap().kills, 1);
+        assert_eq!(setup.notices.try_recv().ok(), None);
+    }
+
+    #[test]
+    fn broken_launch_that_does_not_end_leaves_the_app_unprotected() {
+        // C05: sem confirmação em 5 s, não há segundo Guardian (D14 e D15).
+        let (launch, fake) = broken_launcher(false);
+        let (setup, _dirs) = open("sem-canal-preso", launch, SHORT, |_| {});
+        thread::sleep(Duration::from_millis(4500));
+        assert_eq!(fake.lock().unwrap().pipes.len(), 1, "criou o segundo");
+        assert_eq!(setup.session.phase(), Phase::Opening);
+        wait_phase(&setup.session, Phase::Unprotected, Duration::from_secs(2));
+        let stuck = Notice::GuardianStuck {
+            exe: PathBuf::from(EXE),
+            pid: Some(1001),
+        };
+        assert_eq!(setup.notices.recv(), Ok(stuck));
+        assert_eq!(fake.lock().unwrap().pipes.len(), 1, "criou o segundo");
+    }
+
+    #[test]
+    fn child_without_a_second_handle_still_has_its_end_confirmed() {
+        // C05 com um processo de verdade e a falha do Windows simulada.
+        let child = Command::new("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let process = Process::of_child(&child).unwrap();
+        let failed = Err(io::Error::from_raw_os_error(1816));
+        let mut launched = assemble(child, failed);
+        assert!(launched.channel.is_none());
+        (launched.kill)().unwrap();
+        let confirmed = (launched.wait_end)();
+        assert!(confirmed.is_ok(), "{confirmed:?}");
+        assert!(process.wait(Some(Duration::ZERO)).unwrap(), "ainda vivo");
     }
 
     #[test]

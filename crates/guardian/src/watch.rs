@@ -95,6 +95,11 @@ const GRACE: Duration = Duration::from_millis(500);
 /// Quanto se espera pelo fim do canal depois que o app termina.
 const DRAIN: Duration = Duration::from_secs(1);
 
+/// Quantas mensagens já na fila são lidas, no máximo, antes de uma decisão. É
+/// muito mais do que o app gera (um sinal a cada 2 s), e pouco o bastante para
+/// uma enxurrada não adiar nada: são milésimos de segundo.
+const BACKLOG: usize = 10_000;
+
 /// Quanto o Guardian espera por `aceito` depois de responder `pronto`.
 const ACCEPT_WAIT: Duration = Duration::from_secs(5);
 
@@ -152,7 +157,7 @@ pub fn run(dirs: Dirs, at_step: impl Fn(Step) + Send + Sync + 'static) -> ExitCo
     at_step(Step::Ready);
     // Se o app já morreu, a escrita falha e o canal acaba logo em seguida.
     let _ = say(GuardianMessage::Ready);
-    let Some(app_ended) = wait_for_accept(&events, ACCEPT_WAIT) else {
+    let Some(app_ended_at) = wait_for_accept(&events, ACCEPT_WAIT) else {
         return ExitCode::from(exit::NOT_ACCEPTED);
     };
 
@@ -173,7 +178,7 @@ pub fn run(dirs: Dirs, at_step: impl Fn(Step) + Send + Sync + 'static) -> ExitCo
     follow_app(
         &events,
         Watch::new(accepted_at),
-        app_ended,
+        app_ended_at,
         &clock,
         &|| at_step(Step::Act),
         &mut |text| log.write(text),
@@ -248,20 +253,22 @@ fn say(message: GuardianMessage) -> io::Result<()> {
     output.flush()
 }
 
-/// Espera `aceito` sem gravar nada. `Some(app_ended)`: recebeu, e o app já
-/// tinha terminado ou não. `None`: o Guardian não tem autoridade e deve sair.
-fn wait_for_accept(events: &Receiver<Event>, wait: Duration) -> Option<bool> {
+/// Espera `aceito` sem gravar nada. `Some(app_ended_at)`: recebeu, e o app já
+/// tinha terminado naquele instante, ou ainda não. `None`: o Guardian não tem
+/// autoridade e deve sair.
+fn wait_for_accept(events: &Receiver<Event>, wait: Duration) -> Option<Option<Duration>> {
     let mut deadline = Deadline::after(wait);
-    let mut app_ended = false;
+    let mut app_ended_at = None;
     loop {
         match events.recv_timeout(deadline.left()) {
-            Ok(Event::Line(line)) if is_accept(&line) => return Some(app_ended),
+            Ok(Event::Line(line)) if is_accept(&line) => return Some(app_ended_at),
             // Linhas inúteis em sequência não podem adiar a saída.
             Ok(Event::Line(_)) if deadline.left().is_zero() => return None,
             Ok(Event::Line(_)) => {}
             Ok(Event::AppEnded) => {
-                // Um `aceito` escrito antes da morte ainda está no canal.
-                app_ended = true;
+                // Um `aceito` escrito antes da morte ainda está no canal. O 1 s
+                // começa aqui e continua o mesmo depois do `aceito`.
+                app_ended_at = Some(platform::awake_time().ok()?);
                 deadline = Deadline::after(DRAIN);
             }
             Ok(Event::Cut | Event::EndOfChannel | Event::WaitFailed(_)) => return None,
@@ -336,14 +343,19 @@ pub(crate) enum Event {
     WaitFailed(io::Error),
 }
 
-/// Vigia até o app terminar e anota o que aconteceu.
+/// Vigia até o app terminar e anota o que aconteceu. `app_ended_at`: quando se
+/// percebeu o fim do app, se foi antes de começar a vigiar.
+///
+/// Gravar no log pode demorar, e enquanto isso a fila cresce. Por isso nada é
+/// gravado entre a última leitura da fila e a decisão: as linhas esperam em
+/// `held` e são gravadas depois de agir.
 ///
 /// `clock`, `act` e `log` vêm de fora para que os testes simulem 25 segundos
 /// sem esperar 25 segundos.
 pub(crate) fn follow_app(
     events: &Receiver<Event>,
     watch: Watch,
-    app_ended: bool,
+    app_ended_at: Option<Duration>,
     clock: &dyn Fn() -> Duration,
     act: &dyn Fn(),
     log: &mut dyn FnMut(&str),
@@ -355,12 +367,14 @@ pub(crate) fn follow_app(
         heard: false,
         ended: false,
     };
-    let mut app_ended = app_ended;
+    let mut app_ended_at = app_ended_at;
     let mut overdue_since = None;
     let mut reported = false;
+    let mut held: Vec<String> = Vec::new();
 
-    while !app_ended {
+    while app_ended_at.is_none() {
         let now = clock();
+        let mut found = None;
         let wait = if reported {
             // Nada mais a decidir até o app terminar.
             LIMIT
@@ -373,23 +387,37 @@ pub(crate) fn follow_app(
             let since = *overdue_since.get_or_insert(now);
             let left = GRACE.saturating_sub(now.saturating_sub(since));
             if left.is_zero() {
-                act();
-                let closing = if channel.watch.is_closing() {
-                    " ao fechar"
-                } else {
-                    ""
-                };
-                let silence = channel.watch.silence(now).as_millis();
-                log(&format!("travado{closing} sem_sinal_ms={silence}"));
-                reported = true;
-                continue;
+                // Um sinal recente pode estar na fila, atrás do que atrasou o
+                // Guardian. `now` é de antes da leitura: só se acusa o app pelo
+                // que já tinha chegado até ali.
+                found = channel.catch_up(events, clock, &mut held);
+                if found.is_none() {
+                    let hung = channel.watch.tick(now) == Verdict::Hung;
+                    if hung {
+                        act();
+                    }
+                    held.drain(..).for_each(|text| log(&text));
+                    if hung {
+                        let closing = if channel.watch.is_closing() {
+                            " ao fechar"
+                        } else {
+                            ""
+                        };
+                        let silence = channel.watch.silence(now).as_millis();
+                        log(&format!("travado{closing} sem_sinal_ms={silence}"));
+                        reported = true;
+                    }
+                    continue;
+                }
             }
             left
         };
-        match events.recv_timeout(wait) {
-            Ok(Event::AppEnded) => app_ended = true,
+        match found.map_or_else(|| events.recv_timeout(wait), Ok) {
+            // O que estiver em `held` só é gravado depois da decisão do fim.
+            Ok(Event::AppEnded) => app_ended_at = Some(clock()),
             Ok(Event::WaitFailed(error)) => {
                 // Sem confirmação do fim, nenhum resultado pode ser afirmado.
+                held.drain(..).for_each(|text| log(&text));
                 log(&format!(
                     "vigilância interrompida: não dá para esperar o app ({error})"
                 ));
@@ -405,15 +433,22 @@ pub(crate) fn follow_app(
     }
 
     // O app terminou. O último aviso dele ainda pode estar no canal.
-    let drain_end = clock() + DRAIN;
+    let drain_end = app_ended_at.unwrap_or_else(clock) + DRAIN;
     while !channel.ended {
-        match events.recv_timeout(drain_end.saturating_sub(clock())) {
-            Ok(event) => channel.receive(event, clock(), log),
-            Err(RecvTimeoutError::Timeout) if clock() < drain_end => {}
-            Err(_) => break,
+        let left = drain_end.saturating_sub(clock());
+        if left.is_zero() {
+            // Acabou a espera, mas o que já está na fila ainda vale.
+            channel.catch_up(events, clock, &mut held);
+            break;
+        }
+        match events.recv_timeout(left) {
+            Ok(event) => channel.receive(event, clock(), &mut |text| held.push(text.to_owned())),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     act();
+    held.iter().for_each(|text| log(text));
     log(match (channel.watch.is_closing(), channel.pending) {
         (true, false) => "fim normal",
         (true, true) => "fim normal, com restauração pendente",
@@ -433,6 +468,23 @@ struct Channel {
 }
 
 impl Channel {
+    /// Lê, sem esperar e sem gravar, o que já está na fila, até [`BACKLOG`]
+    /// mensagens. Para antes no fim do app, ou na falta dele, e devolve o evento.
+    fn catch_up(
+        &mut self,
+        events: &Receiver<Event>,
+        clock: &dyn Fn() -> Duration,
+        held: &mut Vec<String>,
+    ) -> Option<Event> {
+        for event in events.try_iter().take(BACKLOG) {
+            if matches!(event, Event::AppEnded | Event::WaitFailed(_)) {
+                return Some(event);
+            }
+            self.receive(event, clock(), &mut |text| held.push(text.to_owned()));
+        }
+        None
+    }
+
     fn receive(&mut self, event: Event, now: Duration, log: &mut dyn FnMut(&str)) {
         match event {
             Event::Line(line) => match str::from_utf8(&line) {
@@ -594,6 +646,18 @@ mod tests {
         queued: Vec<Event>,
         feed: impl FnOnce(mpsc::Sender<Event>) + Send + 'static,
     ) -> Vec<String> {
+        let log = follow_timed(start, queued, Duration::ZERO, feed);
+        log.into_iter().map(|(_, text)| text).collect()
+    }
+
+    /// Igual a [`follow`], com um log em que cada linha demora `log_takes`, e
+    /// com o tempo em que cada coisa aconteceu.
+    fn follow_timed(
+        start: f64,
+        queued: Vec<Event>,
+        log_takes: Duration,
+        feed: impl FnOnce(mpsc::Sender<Event>) + Send + 'static,
+    ) -> Vec<(Duration, String)> {
         let (sender, events) = mpsc::channel();
         for event in queued {
             sender.send(event).unwrap();
@@ -602,16 +666,33 @@ mod tests {
         let began = Instant::now();
         let clock = move || s(start) + began.elapsed();
         let log = RefCell::new(Vec::new());
+        let note = |text: &str| log.borrow_mut().push((began.elapsed(), text.to_owned()));
         follow_app(
             &events,
             Watch::new(s(0.0)),
-            false,
+            None,
             &clock,
-            &|| log.borrow_mut().push("agir".to_owned()),
-            &mut |text| log.borrow_mut().push(text.to_owned()),
+            &|| note("agir"),
+            &mut |text| {
+                note(text);
+                thread::sleep(log_takes);
+            },
         );
         feeder.join().unwrap();
         log.into_inner()
+    }
+
+    /// Quando `start` aconteceu, e quantas vezes.
+    fn when(log: &[(Duration, String)], start: &str) -> (Option<Duration>, usize) {
+        let found = log.iter().filter(|(_, text)| text.starts_with(start));
+        let times: Vec<_> = found.map(|(at, _)| *at).collect();
+        (times.first().copied(), times.len())
+    }
+
+    /// Linhas inúteis sem pausa, para que a fila nunca esvazie.
+    fn flood(sender: &mpsc::Sender<Event>, during: Duration) {
+        let began = Instant::now();
+        while began.elapsed() < during && sender.send(line("ruído")).is_ok() {}
     }
 
     fn line(text: &str) -> Event {
@@ -677,6 +758,119 @@ mod tests {
             end_after(0)(sender);
         });
         assert_eq!(count(&log, "travado"), 1);
+    }
+
+    #[test]
+    fn queue_is_read_again_before_concluding_hung() {
+        // C01: gravar o ruído no log demora mais do que a tolerância. O sinal
+        // recente já estava na fila: o app não pode ser acusado.
+        let queued = vec![line("ruído"), alive(14.9)];
+        let log = follow_timed(15.0, queued, Duration::from_millis(600), end_after(1500));
+        assert_eq!(when(&log, "travado").0, None, "{log:?}");
+        assert_eq!(log.last().unwrap().1, "saída sem aviso", "{log:?}");
+    }
+
+    #[test]
+    fn nothing_is_logged_between_the_last_reading_and_the_verdict() {
+        // A primeira linha é gravada na hora e gasta a tolerância. As outras
+        // saem da fila na última leitura e só são gravadas depois de agir.
+        let queued = vec![line("um"), line("dois"), line("três")];
+        let log = follow_timed(15.0, queued, Duration::from_millis(600), end_after(900));
+        let starts: Vec<_> = log.iter().map(|(_, text)| &text[..4]).collect();
+        assert_eq!(starts[..5], ["igno", "agir", "igno", "igno", "trav"]);
+        assert_eq!(starts.len(), 7, "{log:?}");
+    }
+
+    #[test]
+    fn app_that_already_ended_is_not_hung() {
+        let queued = vec![line("ruído"), Event::AppEnded, Event::EndOfChannel];
+        let log = follow_timed(15.0, queued, Duration::from_millis(600), |_| {});
+        assert_eq!(when(&log, "travado").1, 0, "{log:?}");
+        assert_eq!(log.last().unwrap().1, "saída sem aviso", "{log:?}");
+    }
+
+    #[test]
+    fn endless_flood_does_not_delay_the_verdict() {
+        let log = follow_timed(15.0, vec![], Duration::ZERO, |sender| {
+            flood(&sender, Duration::from_millis(1500));
+            end_after(0)(sender);
+        });
+        let (at, times) = when(&log, "travado");
+        assert_eq!(times, 1);
+        assert!(at.unwrap() < Duration::from_secs(1), "{at:?}");
+    }
+
+    #[test]
+    fn reading_after_the_end_stops_at_one_second() {
+        // C02: 100 linhas a 20 ms cada passariam de 1 s só para serem gravadas.
+        // O aviso estava na fila desde o começo e continua valendo.
+        let mut queued = vec![Event::AppEnded];
+        queued.extend((0..100).map(|_| line("ruído")));
+        queued.push(closing(0.5));
+        let log = follow_timed(1.0, queued, Duration::from_millis(20), |sender| {
+            thread::sleep(Duration::from_millis(1500));
+            drop(sender);
+        });
+        assert_eq!(log.last().unwrap().1, "fim normal");
+        assert_eq!(when(&log, "ignorado").1, 100, "nada some do log");
+        let acted = when(&log, "agir").0.unwrap();
+        assert!(acted < Duration::from_millis(1300), "{acted:?}");
+    }
+
+    #[test]
+    fn endless_flood_does_not_extend_the_reading_after_the_end() {
+        let log = follow_timed(1.0, vec![Event::AppEnded], Duration::ZERO, |sender| {
+            flood(&sender, Duration::from_millis(1500));
+        });
+        let acted = when(&log, "agir").0.unwrap();
+        assert!(acted < Duration::from_millis(1300), "{acted:?}");
+    }
+
+    #[test]
+    fn closing_already_queued_counts_after_the_second() {
+        // O Guardian parou depois de perceber o fim, e o 1 s já passou. O aviso
+        // estava na fila, atrás de linhas inúteis: não pode ficar para trás.
+        let (sender, events) = mpsc::channel();
+        for _ in 0..100 {
+            sender.send(line("ruído")).unwrap();
+        }
+        sender.send(closing(0.5)).unwrap();
+        let log = RefCell::new(Vec::new());
+        follow_app(
+            &events,
+            Watch::new(s(0.0)),
+            Some(s(1.0)),
+            &|| s(4.0),
+            &|| {},
+            &mut |text| log.borrow_mut().push(text.to_owned()),
+        );
+        assert_eq!(log.borrow().last().unwrap(), "fim normal");
+    }
+
+    #[test]
+    fn accept_read_late_does_not_add_another_second() {
+        // O app já tinha terminado quando o `aceito` foi lido: o 1 s é um só.
+        let (sender, events) = mpsc::channel();
+        let began = Instant::now();
+        sender.send(Event::AppEnded).unwrap();
+        let feeder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            sender.send(line("aceito")).unwrap();
+            thread::sleep(Duration::from_millis(1500));
+        });
+        let ended = wait_for_accept(&events, Duration::from_secs(5)).unwrap();
+        let start = platform::awake_time().unwrap();
+        let acted = Cell::new(Duration::ZERO);
+        follow_app(
+            &events,
+            Watch::new(start),
+            ended,
+            &steady_clock(start),
+            &|| acted.set(began.elapsed()),
+            &mut |_| {},
+        );
+        feeder.join().unwrap();
+        assert!(acted.get() < Duration::from_millis(1300), "{acted:?}");
     }
 
     #[test]

@@ -1096,6 +1096,20 @@ fn late_active_after_close_is_ignored() {
 }
 
 #[test]
+fn closing_instant_excludes_the_wait_to_write() {
+    // C03 com processos de verdade: cada escrita espera 500 ms na thread dela.
+    let scene = Scene::new("instante-do-aviso", "");
+    scene.run_app(&["--escrita-atrasada=500", "ativo", "fechar"], secs(10.0));
+    let asked = scene.app_said("fase=Closed").remove(0).awake;
+    let written = scene.app_said("escreveu encerrando ").remove(0).text;
+    let ticks: u64 = written.rsplit(' ').next().unwrap().parse().unwrap();
+    let marked = Duration::from_nanos(ticks * 100);
+    assert!(marked >= asked + secs(0.45), "{marked:?} e {asked:?}");
+    scene.wait_log("fim normal", secs(2.0));
+    scene.finish();
+}
+
+#[test]
 fn never_two_guardians() {
     let scripts = [
         "1 pronto atrasar 3000",
@@ -1556,6 +1570,26 @@ fn watcher_ignores_only_the_data_folder() {
     assert_eq!(code, 1, "{lines:?}");
     assert!(accused(&lines, r"cena-1\dados-2"), "{lines:?}");
     assert!(accused(&lines, APP), "{lines:?}");
+}
+
+#[test]
+fn watcher_accepts_only_folders_among_the_scenes() {
+    // C04: na raiz só cabem cenas, que são pastas.
+    let (scenes, _, real) = watched_folders("vigia-raiz");
+    let watcher = Watcher::start(&scenes, &real);
+    fs::write(scenes.join("solto.txt"), "x").unwrap();
+    let (code, lines) = watcher.end();
+    assert_eq!(code, 1, "{lines:?}");
+    assert!(accused(&lines, r"cenas\solto.txt"), "{lines:?}");
+
+    // Sumiu antes da conferência: não dá mais para saber se era pasta.
+    let watcher = Watcher::start(&scenes, &real);
+    fs::create_dir(scenes.join("passou")).unwrap();
+    fs::remove_dir(scenes.join("passou")).unwrap();
+    let (code, lines) = watcher.end();
+    assert_eq!(code, 1, "{lines:?}");
+    let created = |line: &String| line.starts_with("violação Created") && line.contains("passou");
+    assert!(lines.iter().any(created), "{lines:?}");
 }
 
 #[test]

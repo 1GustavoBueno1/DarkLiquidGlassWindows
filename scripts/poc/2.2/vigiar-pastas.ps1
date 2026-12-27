@@ -6,7 +6,8 @@
   Roda em volta dos testes do Guardian, com um FileSystemWatcher em cada local vigiado:
 
   - a pasta das cenas (src-tauri\target\tmp\cenas): cada teste traz a sua pasta pronta, com um
-    rename. Depois disso, so "dados", com esse nome exato, pode mudar dentro dela;
+    rename. Depois disso, so "dados", com esse nome exato, pode mudar dentro dela. Um arquivo solto
+    entre as cenas e violacao;
   - a pasta real do produto: nada pode mudar. Se ela nao existir, vigia so o aparecimento dela.
 
   Nao cria, altera nem apaga nada nesses locais, e nao inicia o app nem o Guardian.
@@ -60,11 +61,15 @@ while (-not (Test-Path -LiteralPath (Split-Path $missing -Parent))) {
 }
 Start-Watcher 'acima' (Split-Path $missing -Parent) (Split-Path $missing -Leaf) $false
 
-# Em uma cena, pode mudar: a pasta "dados" e o que ha dentro dela. A cena em si pode aparecer, e o
-# Windows avisa que ela mudou quando "dados" e criada.
+# Em uma cena, pode mudar: a pasta "dados" e o que ha dentro dela. A cena em si pode aparecer, mas so
+# se for uma pasta. O evento nao diz o que apareceu; a conferencia e no fim, e o que ja tiver sumido
+# conta como violacao.
 function Test-Allowed([string]$Name, [string]$Change) {
   $parts = $Name -split '\\'
-  if ($parts.Count -eq 1) { return $Change -in 'Created', 'Changed' }
+  if ($parts.Count -eq 1) {
+    return $Change -eq 'Created' -and
+      (Test-Path -LiteralPath (Join-Path $Cenas $Name) -PathType Container)
+  }
   return $parts[1] -ceq 'dados'
 }
 
