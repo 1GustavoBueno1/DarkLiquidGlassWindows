@@ -922,9 +922,19 @@ fn future_or_unreadable_alive_is_ignored() {
     scene.wait_log("travado", secs(12.0));
     let waited = active.elapsed();
     assert!(waited > secs(14.9) && waited < secs(17.0), "{waited:?}");
-    let ignored = scene.guardian_log();
-    let ignored = ignored.iter().filter(|l| l.text.starts_with("ignorado"));
-    assert_eq!(ignored.count(), 4);
+    // Os totais são gravados antes do `travado`.
+    let ignored: Vec<_> = scene
+        .guardian_log()
+        .into_iter()
+        .filter_map(|line| line.text.strip_prefix("ignorado: ").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        ignored,
+        [
+            "sinal de vida com instante ilegível, total=3",
+            "sinal de vida com instante no futuro, total=1"
+        ]
+    );
     drop((guardian, app));
     scene.finish();
 }
