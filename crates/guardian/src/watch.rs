@@ -261,10 +261,14 @@ fn read_channel(
                 Err(_) => board.note(|notes| notes.ignore("linha que não é texto")),
             },
             Ok(_) if line.len() > MAX_LINE => {
-                // Contada já: a quebra que falta pode nunca chegar. Se a leitura
-                // falhar aqui, a próxima também falha, e o canal acaba.
+                // Contada já: a quebra que falta pode nunca chegar.
                 board.note(|notes| notes.ignore("linha com mais de 128 bytes"));
-                let _ = input.skip_until(b'\n');
+                // Uma falha aqui também é o fim: não se sabe onde a linha acaba,
+                // e o que viesse depois poderia passar por uma mensagem.
+                if input.skip_until(b'\n').is_err() {
+                    board.note(Notes::end_channel);
+                    return;
+                }
             }
             Ok(_) if !line.is_empty() => {
                 board.note(|notes| notes.ignore("mensagem cortada no fim do canal"));
@@ -644,6 +648,7 @@ mod tests {
     use std::cell::RefCell;
     use std::io::{BufReader, PipeWriter};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Instant;
 
     fn s(seconds: f64) -> Duration {
@@ -824,6 +829,16 @@ mod tests {
         }
     }
 
+    impl Drop for App {
+        /// Um pânico na thread que faz o papel do app também é o fim dele. Sem
+        /// este aviso, o laço esperaria para sempre e esconderia a falha.
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.board.app_ended(Ok((self.clock)()));
+            }
+        }
+    }
+
     /// Roda o laço com um relógio que começa em `start` e anda em tempo real.
     /// `queued` já foi lido; `feed` roda em outra thread, como o app.
     fn follow(
@@ -961,16 +976,41 @@ mod tests {
         // Atraso percebido em 15,2 s. O sinal de 0,5 s chega depois e vence em
         // 15,5 s: a acusação é em 16 s, não em 15,7 s. O primeiro sinal já foi
         // visto, então a chegada do segundo não acorda a thread principal.
-        let queued = vec![alive(0.1)];
-        let log = follow_timed(15.2, queued, Duration::ZERO, |app| {
-            thread::sleep(Duration::from_millis(100));
-            app.send(alive(0.5)).unwrap();
-            end_after(1500)(app);
+        let began = Instant::now();
+        let clock: Clock = Arc::new(move || s(15.2) + began.elapsed());
+        let app = App::accepted(Arc::clone(&clock));
+        app.send(alive(0.1)).unwrap();
+        app.settle();
+        let board = Arc::clone(&app.board);
+        let (log, lines) = mpsc::channel();
+        thread::spawn(move || {
+            // Só falha se o teste já tiver falhado.
+            let note = |text: &str| drop(log.send((began.elapsed(), text.to_owned())));
+            follow_app(&board, &*clock, &|| note("agir"), &mut |text| note(text));
         });
+
+        // Gravado depois do primeiro olhar: a tolerância já começou.
+        let first = lines.recv().unwrap().1;
+        assert!(first.starts_with("primeiro sinal"), "{first}");
+        app.send(alive(0.5)).unwrap();
+        app.settle();
+        // E ainda não acabou: ela vai pelo menos até 15,7 s.
+        assert_eq!(app.board.look().watch.last, s(0.5));
+        let noted = (app.clock)();
+        assert!(noted < s(15.7), "lido só em {noted:?}");
+
+        end_after(1500)(app);
+        let log: Vec<_> = lines.iter().collect();
         assert_eq!(when(&log, "travado").1, 1, "{log:?}");
         let acted = when(&log, "agir").0.unwrap();
         assert!(acted >= Duration::from_millis(800), "{acted:?}");
         assert!(acted < Duration::from_millis(1300), "{acted:?}");
+        // O silêncio conta do sinal de 0,5 s; do de 0,1 s, daria 400 ms a mais.
+        let silence = log
+            .iter()
+            .find_map(|(_, text)| text.strip_prefix("travado sem_sinal_ms="));
+        let silence = Duration::from_millis(silence.unwrap().parse().unwrap());
+        assert!(silence <= s(15.2) + acted - s(0.5), "{log:?}");
     }
 
     #[test]
@@ -1132,6 +1172,37 @@ mod tests {
         );
     }
 
+    /// Falha na primeira leitura; nas outras, não tem mais nada.
+    struct FailOnce(bool);
+
+    impl Read for FailOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, false) {
+                Err(io::Error::other("falha simulada"))
+            } else {
+                Ok(0)
+            }
+        }
+    }
+
+    #[test]
+    fn failure_inside_a_long_line_ends_the_channel() {
+        // A falha vem no meio do que está sendo jogado fora. Depois dela, a
+        // linha longa acaba e vem um sinal inteiro e recente, que não vale mais.
+        let long = [b'x'; 200];
+        let rest = format!("\n{}", AppMessage::Alive { at: s(14.9) }.to_line());
+        let input = long.chain(FailOnce(true)).chain(rest.as_bytes());
+        let board = Board::new();
+        board.note(|notes| notes.message(Ok(AppMessage::Accepted), s(0.0)));
+        read_channel(BufReader::new(input), &board, &|| s(15.0), &|| {});
+
+        let seen = board.look();
+        assert_eq!(seen.watch.tick(s(15.0)), Verdict::Hung, "{seen:?}");
+        assert!(seen.channel_ended, "{seen:?}");
+        let long_line = BTreeMap::from([("linha com mais de 128 bytes", 1)]);
+        assert_eq!(seen.ignored, long_line, "nada mais foi lido");
+    }
+
     #[test]
     fn endless_line_is_counted_and_does_not_delay_the_verdict() {
         let log = follow_timed(15.0, vec![], Duration::ZERO, |app| {
@@ -1164,6 +1235,8 @@ mod tests {
         });
         assert_eq!(log.last().unwrap().1, "fim normal");
         let acted = when(&log, "agir").0.unwrap();
+        // O canal só fecha em 1,5 s: até 1 s, ainda poderia chegar algo.
+        assert!(acted >= Duration::from_secs(1), "{acted:?}");
         assert!(acted < Duration::from_millis(1300), "{acted:?}");
         assert_eq!(totals(&texts(log)), ["linha desconhecida, total=100"]);
     }
@@ -1211,12 +1284,16 @@ mod tests {
                 app.noise(noise);
                 app.send(alive(14.9)).unwrap();
                 app.settle();
+                // Olhado antes de o relógio andar, e conferido só no fim.
+                let newest = app.board.look().watch.last;
                 millis.store(15_600, Ordering::SeqCst);
                 // Tempo de sobra para o laço olhar de novo e decidir.
                 end_after(700)(app);
+                newest
             });
             let log = follow_at(&board, &clock);
-            feeder.join().unwrap();
+            let newest = feeder.join().unwrap();
+            assert_eq!(newest, s(14.9), "{noise}: o sinal não estava no quadro");
             assert_eq!(count(&log, "travado"), 0, "{noise}: {log:?}");
             assert_eq!(
                 totals(&log),
@@ -1347,6 +1424,23 @@ mod tests {
         assert_eq!(count(&log, "travado ao fechar"), 1, "{log:?}");
         assert_eq!(totals(&log), ["encerrando repetido, total=1"]);
         assert_eq!(log.last().unwrap(), "fim normal", "{log:?}");
+    }
+
+    #[test]
+    fn panic_in_the_feeding_thread_still_ends_the_app() {
+        // Sem o fim do app, o laço esperaria para sempre, e o teste que falhou
+        // nunca apareceria. O quadro é conferido antes para não ficar preso aqui.
+        let clock: Clock = Arc::new(|| s(1.0));
+        let app = App::accepted(Arc::clone(&clock));
+        let board = Arc::clone(&app.board);
+        let feeder = thread::spawn(move || {
+            app.send(alive(0.5)).unwrap();
+            panic!("pânico simulado");
+        });
+        assert!(feeder.join().is_err());
+        assert_eq!(board.look().app_ended_at, Some(s(1.0)));
+        let log = follow_at(&board, &clock);
+        assert_eq!(log.last().unwrap(), "saída sem aviso", "{log:?}");
     }
 
     #[test]

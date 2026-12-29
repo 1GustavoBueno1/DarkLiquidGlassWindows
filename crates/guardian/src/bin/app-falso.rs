@@ -11,6 +11,7 @@
 //! --morrer-antes=<palavra>  termina na hora, com a mensagem ainda na fila
 //! --morrer-depois=<palavra> termina na hora, logo depois de escrevê-la
 //!
+//! aceito         espera `aceito` ser escrito no canal
 //! ativo          espera a abertura terminar, com ou sem Guardian
 //! vivos <s>      gera sinais de vida a cada 2 s
 //! encher <ms>    gera sinais sem parar, até lotar o canal
@@ -31,7 +32,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,6 +86,7 @@ fn main() -> ExitCode {
     };
 
     let log = Arc::new(Log::open(dirs.root()));
+    let accepted = Arc::new(AtomicBool::new(false));
     let full_since = Arc::new(AtomicU64::new(u64::MAX));
     let (sender, notices) = mpsc::channel();
     let notice_log = Arc::clone(&log);
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
     });
     let observer = Observer {
         log: Arc::clone(&log),
+        accepted: Arc::clone(&accepted),
         full_since: Arc::clone(&full_since),
         write_delay: options.write_delay,
         die_before: options.die_before.to_owned(),
@@ -108,6 +111,11 @@ fn main() -> ExitCode {
         let (name, value) = step.split_once(' ').unwrap_or((step, "0"));
         let value: u64 = value.parse().expect("número do passo");
         match name {
+            "aceito" => {
+                while !accepted.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             "ativo" => {
                 while session.phase() == Phase::Opening {
                     thread::sleep(Duration::from_millis(5));
@@ -191,6 +199,8 @@ impl<'a> Options<'a> {
 
 struct Observer {
     log: Arc<Log>,
+    /// `aceito` já foi escrito no canal.
+    accepted: Arc<AtomicBool>,
     /// Quando o canal lotou; `u64::MAX` enquanto não lotar.
     full_since: Arc<AtomicU64>,
     write_delay: Duration,
@@ -227,6 +237,9 @@ impl Observer {
             Moment::Written(line) => {
                 die_if(&self.die_after, line);
                 self.written(line.trim_end());
+                if AppMessage::parse(line.trim_end()) == Ok(AppMessage::Accepted) {
+                    self.accepted.store(true, Ordering::SeqCst);
+                }
             }
         }
     }

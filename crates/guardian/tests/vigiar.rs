@@ -1123,7 +1123,9 @@ fn death_before_accept_is_consumed() {
 
 #[test]
 fn app_dies_before_active() {
-    let scene = Scene::new("morre-antes-do-ativo", "1 ativo atrasar 1000");
+    // Em todas as tentativas: se a primeira perder o prazo de 2 s da `Session`,
+    // a segunda também precisa demorar a responder.
+    let scene = Scene::new("morre-antes-do-ativo", "* ativo atrasar 1000");
     let mut app = scene.app(&["--morrer-depois=aceito", "ativo"]);
     app.wait(secs(10.0));
     scene.wait_log("saída sem aviso", secs(3.0));
@@ -1179,8 +1181,12 @@ fn close_during_opening_cancels() {
 
 #[test]
 fn late_active_after_close_is_ignored() {
-    let scene = Scene::new("ativo-depois", "1 ativo atrasar 1000");
-    scene.run_app(&["esperar 400", "fechar", "esperar 2000"], secs(6.0));
+    // Em todas as tentativas: se a primeira perder o prazo de 2 s da `Session`,
+    // `ativo` também não pode chegar antes do fechamento na segunda.
+    let scene = Scene::new("ativo-depois", "* ativo atrasar 1000");
+    // Fecha entre `aceito` escrito e `ativo` recebido. Com um tempo fixo, um
+    // Guardian que demorasse a nascer ainda não teria recebido `aceito`.
+    scene.run_app(&["aceito", "fechar", "esperar 2000"], secs(6.0));
     assert_eq!(scene.phases(), ["Opening", "Closed"]);
     assert_eq!(scene.app_said("aviso").len(), 0);
     scene.wait_log("fim normal", secs(3.0));
